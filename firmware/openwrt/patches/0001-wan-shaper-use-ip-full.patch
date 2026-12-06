@@ -1,0 +1,11 @@
+--- a/target/linux/airoha/an7563/base-files/usr/sbin/be5000-eth1-shaper
++++ b/target/linux/airoha/an7563/base-files/usr/sbin/be5000-eth1-shaper
+@@ -38,7 +38,7 @@
+ }
+ 
+ apply
+-ip monitor link 2>/dev/null | while read -r line; do
++/usr/libexec/ip-full monitor link 2>/dev/null | while read -r line; do
+ 	case "$line" in
+ 	*" $DEV: "*|*" $DEV@"*) sleep 2; apply ;;
+ 	esac
