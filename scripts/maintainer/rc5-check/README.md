@@ -1,0 +1,5 @@
+# RC5 feed review
+
+GitHub Actions checks the four signed official OpenWrt ARM indexes and seven vendor sources against the sealed RC5 policy at 03:17 UTC. Use **Actions → RC5 feed check → Run workflow** for an immediate run. The run summary highlights changes since the previous successful check. The `rc5-feed-report` artifact contains the complete JSON review for 30 days. GitHub may delay scheduled jobs.
+
+The workflow has read-only repository permissions. It uses the OpenWrt public snapshot key and a compact release policy provided via the `BE5000_RC5_CHECK_POLICY` Actions secret. The pinned checksum identifies the intended baseline without publishing the unreleased inventory. The policy contains package names, installed versions, profile membership and update categories. It contains no credentials or signing key. The workflow needs no access to a build server or router. A newer package or changed source revision is a review item. Signing, deployment and firmware updates are separate operations.

@@ -1,0 +1,75 @@
+name: RC5 feed check
+
+on:
+  schedule:
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: rc5-feed-check
+  cancel-in-progress: false
+
+jobs:
+  check:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+
+      - name: Prepare private release policy
+        env:
+          RC5_POLICY: ${{ secrets.BE5000_RC5_CHECK_POLICY }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/rc5-check/keys" "$RUNNER_TEMP/rc5-check/reports"
+          cp scripts/maintainer/rc5-check/openwrt-snapshots.pem "$RUNNER_TEMP/rc5-check/keys/"
+          python3 - <<'PY'
+          import base64, gzip, hashlib, os
+          from pathlib import Path
+          data = gzip.decompress(base64.b64decode(os.environ["RC5_POLICY"], validate=True))
+          if hashlib.sha256(data).hexdigest() != "d94546c4ef7c34ae736249d0798b8dfcae6b87bd057631994fe955ef27a2832c":
+              raise SystemExit("Unexpected RC5 package policy checksum")
+          (Path(os.environ["RUNNER_TEMP"])/"rc5-check/package-map.csv").write_bytes(data)
+          PY
+
+      - name: Read previous successful check
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          api="repos/$GITHUB_REPOSITORY/actions"
+          id=$(gh api "$api/workflows/rc5-feed-check.yml/runs?status=success&branch=main&per_page=1" --jq '.workflow_runs[0].id // empty')
+          if [ -n "$id" ]; then
+            artifact=$(gh api "$api/runs/$id/artifacts" --jq '.artifacts[] | select(.name == "rc5-feed-report" and .expired == false) | .id')
+            if [ -n "$artifact" ]; then
+              gh run download "$id" --name rc5-feed-report --dir "$RUNNER_TEMP/rc5-previous"
+              cp "$RUNNER_TEMP/rc5-previous/latest.json" "$RUNNER_TEMP/rc5-check/reports/latest.json"
+            fi
+          fi
+
+      - name: Verify official indexes and check upstream revisions
+        run: |
+          docker run --rm \
+            -v "$GITHUB_WORKSPACE/scripts/maintainer/rc5-check:/checker:ro" \
+            -v "$RUNNER_TEMP/rc5-check:/input:ro" \
+            -v "$RUNNER_TEMP/rc5-check/reports:/reports" \
+            alpine:3.23@sha256:469c9ea410b9215eaee7976ba6c0639039b444be8e5d638f7abbada189971eb2 \
+            sh -ec 'apk add --no-cache python3 >/dev/null
+                    exec python3 -I /checker/check.py --apk /sbin/apk --keys /input/keys --baseline /input/package-map.csv --reports /reports'
+
+      - name: Summarize the report
+        run: |
+          python3 scripts/maintainer/rc5-check/summarize.py "$RUNNER_TEMP/rc5-check/reports/latest.json" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Keep the verified report
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: rc5-feed-report
+          path: ${{ runner.temp }}/rc5-check/reports/latest.json
+          if-no-files-found: error
+          retention-days: 30
