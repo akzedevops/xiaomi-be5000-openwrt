@@ -1,0 +1,29 @@
+diff --git a/target/linux/airoha/an7563/base-files/etc/board.d/02_network b/target/linux/airoha/an7563/base-files/etc/board.d/02_network
+index a9ec326..7bccf4d 100644
+--- a/target/linux/airoha/an7563/base-files/etc/board.d/02_network
++++ b/target/linux/airoha/an7563/base-files/etc/board.d/02_network
+@@ -27,13 +27,13 @@ an7563_setup_interfaces()
+ 		ucidef_set_interface_macaddr "lan" "$lan_mac"
+ 		ucidef_set_interface_macaddr "wan" "$wan_mac"
+ 		ucidef_set_label_macaddr "$wan_mac"
+-		# The sockets on the back, left to right: "4" (2.5G), "3", "2", "1".
++		# Facing the sockets on the back, left to right: "1", "2", "3", "4" (2.5G).
+ 		# The LuCI port status shows them in this order
+ 		json_add_array port_order
+-		json_add_string "" eth1
+-		json_add_string "" lan3
+-		json_add_string "" lan2
+ 		json_add_string "" lan1
++		json_add_string "" lan2
++		json_add_string "" lan3
++		json_add_string "" eth1
+ 		json_close_array
+ 		;;
+ 	*)
+diff --git a/version b/version
+index 41e1aff..5cd6e88 100644
+--- a/version
++++ b/version
+@@ -1 +1 @@
+-r39061-215d0527ca-dma-l1-audit-rc5-mt76-e64dbfa6
++r39061-215d0527ca-dma-l1-audit-rc5.1-mt76-e64dbfa6

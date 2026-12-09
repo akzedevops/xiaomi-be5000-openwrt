@@ -1,0 +1,169 @@
+diff --git a/luci.mk b/luci.mk
+index e95d73e38de1494017ed233cbf2b6ab18e211003..7cfb4feef2f3d8e6d446b54dd49a188f0ab07b49 100644
+--- a/luci.mk
++++ b/luci.mk
+@@ -151,11 +151,11 @@ PKG_GITBRANCH:=$(if $(DUMP),x,$(strip $(shell \
+ 	variant="LuCI"; \
+ 	if git log -1 >/dev/null 2>/dev/null; then \
+ 		branch=$$(git branch --format='%(refname:strip=3)' --remote --no-abbrev --contains 2>/dev/null | tail -n1); \
+-		branch=$${branch:-$$(git -c core.abbrev=7 branch --format='%(refname:strip=2)' --contains 2>/dev/null | tail -n1)}; \
+-		if [ "$$branch" != "master" ]; then \
+-			variant="LuCI $${branch:-unknown} branch"; \
+-		else \
++		branch=$${branch:-$$(git symbolic-ref -q --short HEAD 2>/dev/null)}; \
++		if [ "$$branch" = "master" ]; then \
+ 			variant="LuCI Master"; \
++		elif [ -n "$$branch" ]; then \
++			variant="LuCI $$branch branch"; \
+ 		fi; \
+ 	fi; \
+ 	echo "$$variant" \
+diff --git a/modules/luci-base/htdocs/luci-static/resources/network.js b/modules/luci-base/htdocs/luci-static/resources/network.js
+index 0b27c2b5a1949e8539fd795aabbb2486c59d0f73..8039696dd3b57b17cc2f455c2d0734d53428a5d1 100644
+--- a/modules/luci-base/htdocs/luci-static/resources/network.js
++++ b/modules/luci-base/htdocs/luci-static/resources/network.js
+@@ -183,13 +183,17 @@ function isWifiIfname(ifname) {
+ 	return false;
+ }
+ 
++function wifiRadioOf(device) {
++	return L.toArray(device)[0];
++}
++
+ function getWifiSidByNetid(netid) {
+ 	const m = /^(\w+)\.network(\d+)$/.exec(netid);
+ 	if (m) {
+ 		const sections = uci.sections('wireless', 'wifi-iface');
+ 		let n = 0;
+ 		for (let s of sections) {
+-			if (s.device != m[1])
++			if (wifiRadioOf(s.device) != m[1])
+ 				continue;
+ 
+ 			if (++n == +m[2])
+@@ -217,12 +221,12 @@ function getWifiSidByIfname(ifname) {
+ function getWifiNetidBySid(sid) {
+ 	const s = uci.get('wireless', sid);
+ 	if (s != null && s['.type'] == 'wifi-iface') {
+-		const radioname = s.device;
++		const radioname = wifiRadioOf(s.device);
+ 		if (typeof(radioname) == 'string') {
+ 			const sections = uci.sections('wireless', 'wifi-iface');
+ 			let n = 0;
+ 			for (let sec of sections) {
+-				if (sec.device != radioname)
++				if (wifiRadioOf(sec.device) != radioname)
+ 					continue;
+ 
+ 				n++;
+@@ -230,7 +234,7 @@ function getWifiNetidBySid(sid) {
+ 				if (sec['.name'] != s['.name'])
+ 					continue;
+ 
+-				return [ '%s.network%d'.format(s.device, n), s.device ];
++				return [ '%s.network%d'.format(radioname, n), radioname ];
+ 			}
+ 
+ 		}
+@@ -1323,12 +1327,13 @@ Network = baseclass.extend(/** @lends LuCI.network.prototype */ {
+ 			const networkCount = {};
+ 
+ 			for (let wf_if of uciWifiIfaces) {
+-				if (typeof(wf_if.device) != 'string')
++				const radio = wifiRadioOf(wf_if.device);
++				if (typeof(radio) != 'string')
+ 					continue;
+ 
+-				networkCount[wf_if.device] = (networkCount[wf_if.device] || 0) + 1;
++				networkCount[radio] = (networkCount[radio] || 0) + 1;
+ 
+-				const netid = '%s.network%d'.format(wf_if.device, networkCount[wf_if.device]);
++				const netid = '%s.network%d'.format(radio, networkCount[radio]);
+ 
+ 				devices[netid] = this.instantiateDevice(netid);
+ 			}
+@@ -2843,7 +2848,7 @@ Protocol = baseclass.extend(/** @lends LuCI.network.Protocol.prototype */ {
+ 		const uciWifiIfaces = uci.sections('wireless', 'wifi-iface');
+ 
+ 		for (let wf_if of uciWifiIfaces) {
+-			if (typeof(wf_if.device) != 'string')
++			if (typeof(wifiRadioOf(wf_if.device)) != 'string')
+ 				continue;
+ 
+ 			const networks = L.toArray(wf_if.network);
+@@ -3666,7 +3671,7 @@ WifiDevice = baseclass.extend(/** @lends LuCI.network.WifiDevice.prototype */ {
+ 		return Network.prototype.getWifiNetwork(network).then(L.bind(function(networkInstance) {
+ 			const uciWifiIface = (networkInstance.sid ? uci.get('wireless', networkInstance.sid) : null);
+ 
+-			if (uciWifiIface == null || uciWifiIface['.type'] != 'wifi-iface' || uciWifiIface.device != this.sid)
++			if (uciWifiIface == null || uciWifiIface['.type'] != 'wifi-iface' || wifiRadioOf(uciWifiIface.device) != this.sid)
+ 				return Promise.reject();
+ 
+ 			return networkInstance;
+@@ -3743,7 +3748,7 @@ WifiDevice = baseclass.extend(/** @lends LuCI.network.WifiDevice.prototype */ {
+ 				sid = getWifiSidByIfname(network);
+ 		}
+ 
+-		if (sid == null || uci.get('wireless', sid, 'device') != this.sid)
++		if (sid == null || wifiRadioOf(uci.get('wireless', sid, 'device')) != this.sid)
+ 			return Promise.resolve(false);
+ 
+ 		uci.remove('wireless', sid);
+@@ -3959,7 +3964,7 @@ WifiNetwork = baseclass.extend(/** @lends LuCI.network.WifiNetwork.prototype */
+ 	 * or `null` if it cannot be determined.
+ 	 */
+ 	getWifiDeviceName() {
+-		return this.ubus('radio') || this.get('device');
++		return this.ubus('radio') || wifiRadioOf(this.get('device'));
+ 	},
+ 
+ 	/**
+diff --git a/modules/luci-base/root/usr/share/rpcd/ucode/luci b/modules/luci-base/root/usr/share/rpcd/ucode/luci
+index e9ecfeaea44ca57d08d3f164b53ca856fea9c7f5..6febea4f17aa0051c6e25f15cd32bdb87a881ff0 100644
+--- a/modules/luci-base/root/usr/share/rpcd/ucode/luci
++++ b/modules/luci-base/root/usr/share/rpcd/ucode/luci
+@@ -757,6 +757,16 @@ const methods = {
+ 				}
+ 			}
+ 
++			/* board.json can list the ports in the order they have on the case */
++			if (type(board?.port_order) == 'array') {
++				for (let port in ports) {
++					let i = index(board.port_order, port.device);
++
++					if (i >= 0)
++						port.order = i;
++				}
++			}
++
+ 			return { result: ports };
+ 		}
+ 	},
+diff --git a/modules/luci-mod-status/htdocs/luci-static/resources/view/status/include/29_ports.js b/modules/luci-mod-status/htdocs/luci-static/resources/view/status/include/29_ports.js
+index 9490990634e492e5d980e035266675919227f34b..b406564286afc461fbf71ddd9553b70b8ff01d9e 100644
+--- a/modules/luci-mod-status/htdocs/luci-static/resources/view/status/include/29_ports.js
++++ b/modules/luci-mod-status/htdocs/luci-static/resources/view/status/include/29_ports.js
+@@ -462,8 +462,22 @@ return baseclass.extend({
+ 			}
+ 		}
+ 
++		/* A board can give the ports the order they have on the case:
++		 * getBuiltinEthernetPorts() hands it over as "order" */
++		const board_port_order = L.isObject(board) && Array.isArray(board.port_order)
++			? board.port_order : [];
++		const port_rank = function(port) {
++			if (port.order != null)
++				return +port.order;
++
++			const board_rank = board_port_order.indexOf(port.device);
++
++			return (board_rank >= 0) ? board_rank : Infinity;
++		};
++
+ 		known_ports.sort(function(a, b) {
+-			return L.naturalCompare(a.device, b.device);
++			return (port_rank(a) - port_rank(b)) ||
++			       L.naturalCompare(a.device, b.device);
+ 		});
+ 
+ 		return E('div', { 'style': 'display:grid;grid-template-columns:repeat(auto-fit, minmax(70px, 1fr));margin-bottom:1em' }, known_ports.map(function(port) {

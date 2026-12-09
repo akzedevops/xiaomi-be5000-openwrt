@@ -54,6 +54,10 @@ The [patch-by-patch mt76 comparison](rc4-mt76.md) gives each patch's provenance,
 
 RC3 added the two profiles and their broad matching module feed to that board support. RC4 takes the newer upstream bases, drops duplicated changes, gives the new kernel ABI a separate feed, and verifies the Full profile on hardware. The [source capsule and pinned inputs](../../firmware/openwrt/rc4/) cover the cumulative port.
 
+Other inherited board fixes guard the QDMA switch when WAN is down, retain the decoder for recognized NVMEM MAC cells, select the PCIe interrupt controller and retrain populated AN7563 root ports, and propagate thermal register errors. Device-tree binding corrections cover SCU/PBUS, watchdog, the fourth Ethernet register block and the AN7563 thermal block.
+
+A subsequent comparison against Pabragin’s December 5 images found two older features missing throughout RC1–RC4. The Full AWG module lacks the optional IPv4 `tx_batch` parameter. Both profiles export the board’s physical port order but LuCI sorts ports by device name. The ordinary AWG tunnel and Ethernet forwarding are separate from these features. See the [RC5 candidate notes](rc5.md).
+
 ## Validation
 
 ### On a physical BE5000

@@ -1,0 +1,38 @@
+diff --git a/tests/check-luci.py b/tests/check-luci.py
+index 7cf117b..799e76f 100644
+--- a/tests/check-luci.py
++++ b/tests/check-luci.py
+@@ -13,7 +13,7 @@ import sys
+ BOARD_SCRIPT = "etc/board.d/02_network"
+ RPC = "usr/share/rpcd/ucode/luci"
+ VIEW = "www/luci-static/resources/view/status/include/29_ports.js"
+-PHYSICAL_ORDER = ["eth1", "lan3", "lan2", "lan1"]
++PHYSICAL_ORDER = ["lan1", "lan2", "lan3", "eth1"]
+ DEVICES = ["lan1", "lan2", "lan3", "eth1"]
+ 
+ 
+@@ -126,10 +126,12 @@ def render_fixture(files, ucode):
+     orders = [PHYSICAL_ORDER, natural, ["lan10", "lan1", "lan2"], natural, []]
+     cases = [dict(name=name, board=fixture or {}, ports=ports, expected=order)
+              for name, fixture, ports, order in zip(names, fixtures, actual, orders, strict=True)]
+-    legacy_ports = [{k: v for k, v in port.items() if k != "order"} for port in actual[0]]
++    legacy_ports = [{k: v for k, v in port.items() if k != "order"} for port in actual[0]][::-1]
+     missing_rank = [legacy if legacy["device"] == "lan3" else ranked
+-                    for legacy, ranked in zip(legacy_ports, actual[0], strict=True)]
+-    conflicting = [{**port, "order": i} for i, port in enumerate(legacy_ports)]
++                    for legacy, ranked in zip(legacy_ports, actual[0][::-1], strict=True)]
++    rpc_order = ["lan3", "lan1", "eth1", "lan2"]
++    rpc_ranks = dict(zip(rpc_order, range(4)))
++    conflicting = [{**port, "order": rpc_ranks[port["device"]]} for port in legacy_ports]
+     cases.extend([
+         dict(name="no RPC uses board order", board=board, ports=[], expected=PHYSICAL_ORDER,
+              fallback=True),
+@@ -140,7 +142,7 @@ def render_fixture(files, ucode):
+         dict(name="one missing RPC rank uses board order", board=board, ports=missing_rank,
+              expected=PHYSICAL_ORDER),
+         dict(name="RPC ranks take precedence over board order", board=board, ports=conflicting,
+-             expected=DEVICES),
++             expected=rpc_order),
+     ])
+     return {"view": view, "cases": cases}
+ 

@@ -1,0 +1,81 @@
+#!/bin/sh
+set -eu
+mount -t proc proc /proc
+mount -t sysfs sys /sys
+mount -t devtmpfs dev /dev
+finish() { echo "RESULT=$1"; sync; poweroff -f; }
+trap 'finish failed' EXIT
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+ip() { /sbin/ip "$@"; }
+uname -a
+insmod /test/amneziawg.ko
+param=/sys/module/amneziawg/parameters/tx_batch
+echo "initial tx_batch=$(cat "$param")"
+test "$(cat "$param")" = Y
+ip link set lo up
+ip netns add left
+ip link add r0 type veth peer name l0
+ip link set l0 netns left
+ip addr add 192.0.2.2/30 dev r0
+ip link set r0 up
+left() { ip netns exec left "$@"; }
+left /sbin/ip link set lo up
+left /sbin/ip addr add 192.0.2.1/30 dev l0
+left /sbin/ip link set l0 up
+ip link add awgr type amneziawg
+left /sbin/ip link add awgl type amneziawg
+umask 077
+awg genkey > /tmp/r
+awg genkey > /tmp/l
+rpub=$(awg pubkey < /tmp/r)
+lpub=$(awg pubkey < /tmp/l)
+awg set awgr private-key /tmp/r listen-port 17201 s4 12 peer "$lpub" allowed-ips 198.51.100.1/32 endpoint 192.0.2.1:17202
+left awg set awgl private-key /tmp/l listen-port 17202 s4 12 peer "$rpub" allowed-ips 198.51.100.2/32 endpoint 192.0.2.2:17201
+ip addr add 198.51.100.2/30 dev awgr
+ip link set awgr up mtu 1376
+left /sbin/ip addr add 198.51.100.1/30 dev awgl
+left /sbin/ip link set awgl up mtu 1376
+# Read counters by field name so changes to SNMP field order are harmless.
+stats() { awk '/^Udp:/ {if (!k) {for (i=2;i<=NF;i++) if ($i=="InErrors") k=i} else {print $k; exit}}' /proc/net/snmp; }
+for mode in deferred software reduced-mtu; do
+    if [ "$mode" = reduced-mtu ]; then
+        /sbin/ip link set r0 mtu 1100
+        left /sbin/ip link set l0 mtu 1100
+        base=29200
+    elif [ "$mode" = software ]; then
+        /sbin/ethtool -K r0 tx-gso-list off
+        left /sbin/ethtool -K l0 tx-gso-list off
+        /sbin/ethtool -k r0 | /bin/busybox grep -q 'tx-gso-list: off'
+        left /sbin/ethtool -k l0 | /bin/busybox grep -q 'tx-gso-list: off'
+        base=28200
+    else
+        /sbin/ethtool -k r0 | /bin/busybox grep -q 'tx-gso-list: on'
+        left /sbin/ethtool -k l0 | /bin/busybox grep -q 'tx-gso-list: on'
+        base=27200
+    fi
+    for setting in Y N; do
+        echo "$setting" > "$param"
+        test "$(cat "$param")" = "$setting"
+        if [ "$setting" = Y ]; then port=$((base + 1)); else port=$((base + 2)); fi
+        echo "testing segmentation=$mode tx_batch=$setting"
+        if [ "$mode" = deferred ]; then
+            expect=no
+            if [ "$setting" = Y ]; then expect=yes; fi
+            /test/observe r0 "$expect" & observer=$!
+        fi
+        /test/stream server 198.51.100.2 "$port" & server=$!
+        sleep 1
+        left /test/stream client 198.51.100.2 "$port"
+        wait "$server"
+        if [ "$mode" = deferred ]; then
+            kill "$observer"
+            wait "$observer"
+        fi
+        right_err=$(stats)
+        left_err=$(left cat /proc/net/snmp | awk '/^Udp:/ {if (!k) {for (i=2;i<=NF;i++) if ($i=="InErrors") k=i} else {print $k; exit}}')
+        echo "UDP InErrors left=$left_err right=$right_err"
+        test "$right_err" = 0 && test "$left_err" = 0 || exit 1
+    done
+done
+trap - EXIT
+finish pass

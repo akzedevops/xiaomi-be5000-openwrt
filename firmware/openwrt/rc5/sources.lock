@@ -1,0 +1,6 @@
+openwrt 215d0527ca4076c28a6642446c477515684932df https://github.com/openwrt/openwrt.git
+packages 36c97e9800145cc7abd83327f225646e4d5f3c41 https://github.com/openwrt/packages.git
+luci 252274ee7a8ea25750749c0f3511699a24899e60 https://github.com/openwrt/luci.git
+routing ea8633da9c461a9bdc62a0323439d31180762e03 https://github.com/openwrt/routing.git
+awg 03b62269e2edc168504f057cffaafda11b25ed92 https://github.com/Slava-Shchipunov/awg-openwrt.git
+zapret 1b04a87558ec7965bfed0ef7fb557997872dd699 https://github.com/remittor/zapret-openwrt.git

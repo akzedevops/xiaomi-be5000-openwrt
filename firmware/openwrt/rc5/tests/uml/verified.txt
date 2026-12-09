@@ -1,0 +1,29 @@
+Linux (none) 6.18.66 #1 Wed Dec  9 11:30:32 UTC 2026 x86_64 GNU/Linux
+initial tx_batch=Y
+testing segmentation=deferred tx_batch=Y
+server verified 4194377 bytes received
+client verified 4194377 bytes received
+outer AWG packets=340 aggregate-above-1500=187 largest-ip=58248
+UDP InErrors left=0 right=0
+testing segmentation=deferred tx_batch=N
+server verified 4194377 bytes received
+client verified 4194377 bytes received
+outer AWG packets=3164 aggregate-above-1500=0 largest-ip=1448
+UDP InErrors left=0 right=0
+testing segmentation=software tx_batch=Y
+server verified 4194377 bytes received
+client verified 4194377 bytes received
+UDP InErrors left=0 right=0
+testing segmentation=software tx_batch=N
+server verified 4194377 bytes received
+client verified 4194377 bytes received
+UDP InErrors left=0 right=0
+testing segmentation=reduced-mtu tx_batch=Y
+server verified 4194377 bytes received
+client verified 4194377 bytes received
+UDP InErrors left=0 right=0
+testing segmentation=reduced-mtu tx_batch=N
+server verified 4194377 bytes received
+client verified 4194377 bytes received
+UDP InErrors left=0 right=0
+RESULT=pass

@@ -2,7 +2,7 @@
 
 **English** · [Русский](README.ru.md)
 
-**Fork release — RC4.** Download the [plain and full firmware, source capsule and signed package feed](https://github.com/akzedevops/xiaomi-be5000-openwrt/releases/tag/be5000-openwrt-20261209-rc4). The [RC4 change log and hardware results](docs/en/rc4.md) cover the upstream rebase, retained board fixes and Ethernet rollback. The installation guide below also documents earlier builds.
+**RC5.1 for Xiaomi BE5000.** Download the [Plain and Full firmware](https://github.com/akzedevops/xiaomi-be5000-openwrt/releases/tag/be5000-openwrt-20261209-rc5.1). Full booted on a BE5000 over Ethernet with its settings preserved. LuCI shows the rear sockets as `lan1`, `lan2`, `lan3`, `eth1`. Plain passed offline verification. Both use the [signed RC5 package feed](https://akzedevops.github.io/xiaomi-be5000-openwrt/rc5/). The stock installer below downloads Pabragin’s images. [RC5.1 changes, upgrade and rollback](docs/en/rc5.1.md)
 
 > [!IMPORTANT]
 > **TL;DR.** This repository shows how to install OpenWrt on the Xiaomi BE5000 with only root SSH access, and how to recover the router over UART if the bootloader is broken.
@@ -24,13 +24,13 @@
 
 ## 1. What works
 
-Everything below is tested on a BE5000 running this firmware.
+The throughput measurements below come from Pabragin’s hardware tests. The release notes record the checks performed on each fork build.
 
 | What | How it works |
 |---|---|
-| **System** | OpenWrt SNAPSHOT `r36539+2117`, **Linux 6.18.64** kernel ([build details](firmware/openwrt/README.md)) |
+| **System** | RC4, RC5 and RC5.1 use Linux 6.18.66. Pabragin’s earlier December 5 build used Linux 6.18.64. |
 | **5 GHz Wi-Fi** | 3x3, 160 MHz, Wi-Fi 6/7. A 2x2 MacBook (2 streams, 2402 Mbit/s link): **1897 Mbit/s** download, **1778 Mbit/s** upload ([test](docs/en/technical.md#speed)) |
-| **Wi-Fi 7** | WPA3 with GCMP-256 and MLO (2.4 + 5 GHz) also go through the NPU: a Wi-Fi 7 client on WPA3 uploads 1560–1760 Mbit/s. An MLO network is turned on in LuCI: **Network → Advanced settings** |
+| **Wi-Fi 7** | Eligible single-link WPA3 traffic can use NPU offload. For MLO stations, Linux handles forwarding and replay checks. Configure MLO under **Network → Advanced settings**. |
 | **2.4 GHz Wi-Fi** | 2x2, works, 20/40 MHz |
 | **Hardware offload** | Wi-Fi ↔ wired traffic goes through the PPE and the NPU; the CPU is ~10% busy at full speed. The NPU can be turned off in LuCI when a fast VPN matters more ([details](#npu-offload-and-vpn)) |
 | **VPN** (VPN image) | AmneziaWG 3.1, Xray from the Amnezia fork (VLESS, Reality, xhttp) with luci-app-xray, zapret, https-dns-proxy, pbr with dnsmasq-full (domain rules through nftset); all with LuCI ([details](#two-images)) |
@@ -38,9 +38,9 @@ Everything below is tested on a BE5000 running this firmware.
 | **Ports** | 2.5 Gbit/s WAN (DHCP client) and three 1 Gbit/s LAN ports. The numbers on the case: 1–3 are `lan1`–`lan3`, 4 is the 2.5 Gbit/s port (`eth1`). The WAN port also works at 1 Gbit/s (a 1 Gbit/s ONT or switch): stable link, ~920 Mbit/s upload with offload ([details](docs/en/technical.md#what-this-build-changes)) |
 | **Settings** | survive reboots and power cuts, and are kept across firmware upgrades; about 79 MiB free in `/overlay` for settings and packages |
 | **Temperature** | SoC sensors in `/sys/class/thermal` (63–69 °C); the CPU is throttled at 105 °C. A 24-hour chart of the CPU, SoC and Wi-Fi temperatures: **Status → Realtime Graphs → Temperature** |
-| **Reboot** | warm and cold reboots and the reboot after `sysupgrade` without hangs: the CPUs switch to 500 MHz before the reset. If the system hangs, the watchdog reboots it after ~30 s |
+| **Reboot** | The CPUs switch to 500 MHz before reset. The board watchdog driver defaults to a 24-second timeout. |
 | **Management** | LuCI web UI and SSH at `192.168.1.1`, upgrades with `sysupgrade`. LuCI in English, Russian, Ukrainian, Chinese, German, Spanish, French and Brazilian Portuguese: picked by the browser or in **System → System → Language and Style**. Each radio's dialog offers only its own band (iwinfo fix for the MT7992, whose two radios are one device) |
-| **Packages** | `apk add` from the OpenWrt feeds; kernel modules (`kmod-*`, all 1100 of them), the target-specific packages (`iptables-nft`, `ebtables-nft`, `uqmi` and others) and the packages of the VPN image from [this build's own feed](https://pabragin.github.io/xiaomi-be5000-openwrt/) |
+| **Packages** | Both profiles use their release’s signed feed for optional kernel modules. [RC5.1 package feed](https://akzedevops.github.io/xiaomi-be5000-openwrt/rc5/) · [RC5 builder instructions](docs/en/rc5.md) |
 | **MAC addresses** | from the router's label, taken from its factory calibration |
 
 **Limitation:** download to a single fast client tops out at about 1.9 Gbit/s. The limit is the PCIe link between the CPU and the radio (one lane, 5 GT/s).
@@ -60,9 +60,9 @@ All the VPN services of the VPN image are in the LuCI **Services** menu: Amnezia
 
 - **Everything is off in the VPN image.** The packages are installed, but no service runs until it is set up and enabled in LuCI. DNS over HTTPS is off too, because once enabled it takes over the DNS of the whole network.
 - **Xray in LuCI:** **Services → Xray** ([luci-app-xray](https://github.com/yichya/luci-app-xray), English only). For a server with xhttp choose the transport **SplitHTTP (XHTTP)**. Once enabled it proxies the LAN transparently; DNS and the routing rules are on its own tabs.
-- **On the plain image** the same packages install with `apk add` from [this build's feed](https://pabragin.github.io/xiaomi-be5000-openwrt/).
-- **Also in the feed, with `apk add` only:** `luci-app-podkop` (with `luci-i18n-podkop-ru`; pulls in sing-box), `luci-app-nikki` (mihomo), `youtubeUnblock` + `luci-app-youtubeUnblock`, `byedpi`. They are not in the images: sing-box and mihomo take 10–19 MB each. They install into `/overlay` (~79 MB). As anywhere on OpenWrt, `sysupgrade` keeps the settings but not added packages: install them again after an upgrade and they pick up their settings. The VPN image has them built in.
-- **New releases reach the feed by themselves.** Once a day a GitHub workflow checks the release tags of podkop, nikki, PassWall, PassWall2, OpenClash, zapret, youtubeUnblock, AmneziaWG, Argon and steer, rebuilds what is new for this firmware and publishes it here. `apk update && apk upgrade` picks it up. The list: [scripts/maintainer/feed-sources.txt](scripts/maintainer/feed-sources.txt).
+- On Plain, install optional VPN packages with `apk add` from the feed for that firmware release.
+- Pabragin’s separate feed offers additional software such as podkop and nikki. Check the package inventory for the specific fork release before installing optional software. After sysupgrade, reinstall packages added to the writable overlay.
+- The fork’s signed release feeds are snapshots. Pabragin maintains a separate workflow for updating third-party packages.
 
 ### Example: AmneziaWG client
 
@@ -247,7 +247,7 @@ For the VPN image use the same commands with `openwrt-airoha-an7563-xiaomi_be500
 | Xiaomi stock, xinyooo, iscle | straight to the latest release: [install](#3-install) or [`sysupgrade -n`](#from-xinyooo-or-iscle-openwrt) |
 
 > [!WARNING]
-> From any be5000-openwrt version before 2026-10-18 upgrade only through 20261018. Only that release moves the settings from the old 40 MiB partition to the new 93 MiB one. Newer releases do not move the old layout: they format the settings partition and the settings are lost.
+> If upgrading from before 2026-10-18, follow the documented migration through 20261018 and back up the settings first. That release moved the old 40 MiB layout. A current normal boot uses a RAM overlay if persistent storage cannot be attached. Settings written in RAM disappear on reboot.
 
 ## 4. If the bootloader is broken: UART
 
