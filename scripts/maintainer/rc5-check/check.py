@@ -30,6 +30,9 @@ WATCH = {
 
 def fetch(url):
     request = Request(url, headers={"User-Agent": "BE5000-RC5-feed-check/1"})
+    token = os.environ.get("GITHUB_TOKEN")
+    if token and url.startswith(GITHUB + "/"):
+        request.add_unredirected_header("Authorization", "Bearer " + token)
     with urlopen(request, timeout=35) as response:
         return response.read()
 

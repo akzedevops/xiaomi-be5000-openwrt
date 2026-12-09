@@ -53,8 +53,10 @@ jobs:
           fi
 
       - name: Verify official indexes and check upstream revisions
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
         run: |
-          docker run --rm \
+          docker run --rm --env GITHUB_TOKEN \
             -v "$GITHUB_WORKSPACE/scripts/maintainer/rc5-check:/checker:ro" \
             -v "$RUNNER_TEMP/rc5-check:/input:ro" \
             -v "$RUNNER_TEMP/rc5-check/reports:/reports" \
