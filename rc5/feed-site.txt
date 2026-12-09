@@ -1,0 +1,1 @@
+https://akzedevops.github.io/xiaomi-be5000-openwrt/rc5/kmods/6.18.66-1-8ff753b8b00afee23b121556213feb50/packages.adb
