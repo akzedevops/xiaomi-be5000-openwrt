@@ -1,0 +1,13 @@
+diff --git a/target/linux/airoha/Makefile b/target/linux/airoha/Makefile
+index caab51ed404e1cdbe5f1edbe50759ce03577ef81..84d1afaafe905f3a8d1d99e28ab05f3f1eec91a9 100644
+--- a/target/linux/airoha/Makefile
++++ b/target/linux/airoha/Makefile
+@@ -3,7 +3,7 @@ include $(TOPDIR)/rules.mk
+ ARCH:=arm
+ BOARD:=airoha
+ BOARDNAME:=Airoha ARM
+-SUBTARGETS:=en7523 an7581 an7583
++SUBTARGETS:=en7523 an7563 an7581 an7583
+ FEATURES:=dt dt-overlay squashfs nand ramdisk gpio
+ 
+ KERNEL_PATCHVER:=6.18

@@ -1,0 +1,4 @@
+PASS skip empty removal request: ['sample', 'sample-tools']
+PASS ignore absent packages with no exact match: ['sample', 'sample-tools']
+PASS remove only exact installed name and add with scripts disabled: ['addition', 'sample-tools']
+PASS stop the image recipe when apk del fails: ['sample', 'sample-tools']

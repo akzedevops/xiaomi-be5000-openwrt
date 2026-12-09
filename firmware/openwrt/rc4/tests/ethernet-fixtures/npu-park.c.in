@@ -1,0 +1,38 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
+#include <assert.h>
+#include <stdbool.h>
+#include <errno.h>
+#include <stdint.h>
+#include <setjmp.h>
+typedef uint32_t u32;
+#define AN7552_CORES 2
+#define AN7552_PARK_CONTROL 0
+#define BOOT_CONFIG 4
+#define BOOT_TRIGGER 8
+struct an7552_npu {char *regs;bool running,cores_started,failed,tdma_enabled,ppe_enabled;void *dev;};
+static int bad_core,polls,panic_timeout;
+static jmp_buf escape;
+#define readl_poll_timeout(...) (++polls==bad_core)
+#define writel(...) ((void)0)
+#define dev_err(...) ((void)0)
+#define usleep_range(...) ((void)0)
+#define WRITE_ONCE(x,v) ((x)=(v))
+#define panic(...) longjmp(escape,1)
+static void __an7552_npu_stop(struct an7552_npu *n){}
+/* SOURCE static int halt_cores( */
+/* SOURCE static void __an7552_npu_require_quiescent( */
+int main(void){
+    static struct an7552_npu n;
+    for(int i=0;i<=4;i++){
+        n=(struct an7552_npu){.cores_started=true,.ppe_enabled=i==3,.tdma_enabled=i==4};
+        polls=0;panic_timeout=3;bad_core=i;
+        if(!setjmp(escape)){
+            __an7552_npu_require_quiescent(&n);
+            assert(!i && !n.cores_started && polls==2);
+        } else {
+            assert(i && !panic_timeout && n.cores_started);
+            if(i<3) assert(polls==i && n.failed);
+            else assert(!polls);
+        }
+    }
+}

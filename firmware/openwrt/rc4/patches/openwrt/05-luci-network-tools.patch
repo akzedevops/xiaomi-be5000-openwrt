@@ -1,0 +1,2423 @@
+diff --git a/package/network/config/luci-app-amneziawg-menu/Makefile b/package/network/config/luci-app-amneziawg-menu/Makefile
+new file mode 100644
+index 0000000000000000000000000000000000000000..c89316231839b972a3ff4f523335023ef8caf974
+--- /dev/null
++++ b/package/network/config/luci-app-amneziawg-menu/Makefile
+@@ -0,0 +1,17 @@
++# SPDX-License-Identifier: GPL-2.0-only
++
++include $(TOPDIR)/rules.mk
++
++PKG_NAME:=luci-app-amneziawg-menu
++PKG_VERSION:=1
++PKG_RELEASE:=2
++PKG_LICENSE:=GPL-2.0-only
++
++LUCI_TITLE:=LuCI menu entry for AmneziaWG
++LUCI_DESCRIPTION:=Services → AmneziaWG: lists the AmneziaWG interfaces and creates a new one
++LUCI_DEPENDS:=+luci-base +luci-proto-amneziawg
++LUCI_PKGARCH:=all
++
++include $(TOPDIR)/feeds/luci/luci.mk
++
++# call BuildPackage - OpenWrt buildroot signature
+diff --git a/package/network/config/luci-app-amneziawg-menu/htdocs/luci-static/resources/view/amneziawg-menu/overview.js b/package/network/config/luci-app-amneziawg-menu/htdocs/luci-static/resources/view/amneziawg-menu/overview.js
+new file mode 100644
+index 0000000000000000000000000000000000000000..083d9cc46547501f1a4c16f9c0a09d296a7b80f1
+--- /dev/null
++++ b/package/network/config/luci-app-amneziawg-menu/htdocs/luci-static/resources/view/amneziawg-menu/overview.js
+@@ -0,0 +1,112 @@
++'use strict';
++'require view';
++'require uci';
++'require ui';
++
++function awgInterfaces() {
++	return uci.sections('network', 'interface').filter(function(s) {
++		return s.proto == 'amneziawg';
++	});
++}
++
++function zoneOf(name) {
++	var zone = uci.sections('firewall', 'zone').filter(function(z) {
++		return L.toArray(z.network).indexOf(name) > -1;
++	})[0];
++
++	return zone ? zone.name : null;
++}
++
++/* themes differ: Argon drops list markers and section padding */
++var BOX = 'padding:0.5rem 1rem 1rem';
++
++function freeName() {
++	for (var i = 0; ; i++)
++		if (!uci.get('network', 'awg' + i))
++			return 'awg' + i;
++}
++
++return view.extend({
++	load: function() {
++		return Promise.all([ uci.load('network'), uci.load('firewall') ]);
++	},
++
++	handleCreate: function(name) {
++		var wan = uci.sections('firewall', 'zone').filter(function(z) {
++			return z.name == 'wan';
++		})[0];
++
++		uci.add('network', 'interface', name);
++		uci.set('network', name, 'proto', 'amneziawg');
++
++		if (wan) {
++			var nets = L.toArray(wan.network);
++
++			if (nets.indexOf(name) < 0)
++				uci.set('firewall', wan['.name'], 'network', nets.concat([ name ]));
++		}
++
++		return uci.save().then(function() {
++			window.location.href = L.url('admin/network/network');
++		});
++	},
++
++	render: function() {
++		var ifaces = awgInterfaces(),
++		    name = freeName(),
++		    rows = ifaces.map(function(s) {
++			var peers = uci.sections('network', 'amneziawg_' + s['.name']),
++			    hosts = peers.map(function(p) {
++				return p.endpoint_host ? p.endpoint_host + (p.endpoint_port ? ':' + p.endpoint_port : '') : null;
++			}).filter(function(h) { return h; });
++
++			return E('tr', { 'class': 'tr' }, [
++				E('td', { 'class': 'td' }, E('strong', s['.name'])),
++				E('td', { 'class': 'td' }, s.disabled == '1' ? _('Disabled') : _('Enabled')),
++				E('td', { 'class': 'td' }, String(peers.length)),
++				E('td', { 'class': 'td' }, hosts.join(', ') || '—'),
++				E('td', { 'class': 'td' }, zoneOf(s['.name']) || _('none'))
++			]);
++		});
++
++		var list = rows.length ? E('table', { 'class': 'table' }, [
++			E('tr', { 'class': 'tr table-titles' }, [
++				E('th', { 'class': 'th' }, _('Interface')),
++				E('th', { 'class': 'th' }, _('State')),
++				E('th', { 'class': 'th' }, _('Peers')),
++				E('th', { 'class': 'th' }, _('Server')),
++				E('th', { 'class': 'th' }, _('Firewall zone'))
++			])
++		].concat(rows)) : E('p', {}, E('em', _('There are no AmneziaWG interfaces yet.')));
++
++		return E('div', { 'class': 'cbi-map' }, [
++			E('h2', _('AmneziaWG')),
++			E('div', { 'class': 'cbi-map-descr' }, _('AmneziaWG is set up as a network interface. Its settings are in Network → Interfaces, the handshakes and the traffic in Status → AmneziaWG.')),
++			E('div', { 'class': 'cbi-section' }, [
++				list,
++				E('div', { 'class': 'right', 'style': BOX }, [
++					E('a', { 'class': 'btn cbi-button cbi-button-neutral', 'href': L.url('admin/status/amneziawg') }, _('Status')), ' ',
++					E('a', { 'class': 'btn cbi-button cbi-button-neutral', 'href': L.url('admin/network/network') }, _('Interfaces'))
++				])
++			]),
++			E('div', { 'class': 'cbi-section' }, [
++				E('h3', _('New client')),
++				E('ol', { 'style': 'margin:0;padding:0.5rem 1rem 0.5rem 2.5rem' }, [
++					E('li', { 'style': 'list-style-type:decimal' }, _('Create the interface: %s appears in Network → Interfaces, in the wan firewall zone.').format(name)),
++					E('li', { 'style': 'list-style-type:decimal' }, _('Click Edit next to %s.').format(name)),
++					E('li', { 'style': 'list-style-type:decimal' }, _('On the General Settings tab click Load configuration…, choose the .conf file (in the AmneziaVPN app: share the connection in the AmneziaWG native format) and click Import settings.')),
++					E('li', { 'style': 'list-style-type:decimal' }, _('On the Peers tab edit the peer and turn on Route Allowed IPs: with AllowedIPs = 0.0.0.0/0 all traffic goes into the tunnel.')),
++					E('li', { 'style': 'list-style-type:decimal' }, _('Click Save & Apply.'))
++				]),
++				E('div', { 'class': 'right', 'style': BOX }, E('button', {
++					'class': 'btn cbi-button-add',
++					'click': ui.createHandlerFn(this, 'handleCreate', name)
++				}, _('Create interface %s').format(name)))
++			])
++		]);
++	},
++
++	handleSaveApply: null,
++	handleSave: null,
++	handleReset: null
++});
+diff --git a/package/network/config/luci-app-amneziawg-menu/po/de/amneziawg-menu.po b/package/network/config/luci-app-amneziawg-menu/po/de/amneziawg-menu.po
+new file mode 100644
+index 0000000000000000000000000000000000000000..9669f917d084fa9307a35e7a43a6666654e63988
+--- /dev/null
++++ b/package/network/config/luci-app-amneziawg-menu/po/de/amneziawg-menu.po
+@@ -0,0 +1,47 @@
++msgid ""
++msgstr ""
++"Content-Type: text/plain; charset=UTF-8\n"
++"Language: de\n"
++
++msgid "AmneziaWG is set up as a network interface. Its settings are in Network → Interfaces, the handshakes and the traffic in Status → AmneziaWG."
++msgstr "AmneziaWG wird als Netzwerkschnittstelle eingerichtet. Die Einstellungen stehen unter „Netzwerk → Schnittstellen“, Handshakes und Verkehr unter „Status → AmneziaWG“."
++
++msgid "There are no AmneziaWG interfaces yet."
++msgstr "Es gibt noch keine AmneziaWG-Schnittstellen."
++
++msgid "State"
++msgstr "Zustand"
++
++msgid "Peers"
++msgstr "Partner"
++
++msgid "Server"
++msgstr "Server"
++
++msgid "Firewall zone"
++msgstr "Firewall-Zone"
++
++msgid "none"
++msgstr "keine"
++
++msgid "New client"
++msgstr "Neuer Client"
++
++msgid "Create the interface: %s appears in Network → Interfaces, in the wan firewall zone."
++msgstr "Schnittstelle anlegen: %s erscheint unter „Netzwerk → Schnittstellen“ in der Firewall-Zone wan."
++
++msgid "Click Edit next to %s."
++msgstr "Klicken Sie neben %s auf „Bearbeitung“."
++
++msgid "On the General Settings tab click Load configuration…, choose the .conf file (in the AmneziaVPN app: share the connection in the AmneziaWG native format) and click Import settings."
++msgstr "Klicken Sie im Reiter „Allgemeine Einstellungen“ auf Load configuration…, wählen Sie die .conf-Datei (in der AmneziaVPN-App: die Verbindung im Format AmneziaWG native format teilen) und klicken Sie auf Import settings."
++
++msgid "On the Peers tab edit the peer and turn on Route Allowed IPs: with AllowedIPs = 0.0.0.0/0 all traffic goes into the tunnel."
++msgstr "Bearbeiten Sie im Reiter Peers den Partner und schalten Sie Route Allowed IPs ein: mit AllowedIPs = 0.0.0.0/0 geht der gesamte Verkehr in den Tunnel."
++
++msgid "Click Save & Apply."
++msgstr "Klicken Sie auf „Speichern & Anwenden“."
++
++msgid "Create interface %s"
++msgstr "Schnittstelle %s anlegen"
++
+diff --git a/package/network/config/luci-app-amneziawg-menu/po/es/amneziawg-menu.po b/package/network/config/luci-app-amneziawg-menu/po/es/amneziawg-menu.po
+new file mode 100644
+index 0000000000000000000000000000000000000000..f5c97084c81df5785d83e23c90552808219340d4
+--- /dev/null
++++ b/package/network/config/luci-app-amneziawg-menu/po/es/amneziawg-menu.po
+@@ -0,0 +1,47 @@
++msgid ""
++msgstr ""
++"Content-Type: text/plain; charset=UTF-8\n"
++"Language: es\n"
++
++msgid "AmneziaWG is set up as a network interface. Its settings are in Network → Interfaces, the handshakes and the traffic in Status → AmneziaWG."
++msgstr "AmneziaWG se configura como una interfaz de red. Sus ajustes están en «Red → Interfaces»; los handshakes y el tráfico, en «Estado → AmneziaWG»."
++
++msgid "There are no AmneziaWG interfaces yet."
++msgstr "Todavía no hay interfaces AmneziaWG."
++
++msgid "State"
++msgstr "Estado"
++
++msgid "Peers"
++msgstr "Pares"
++
++msgid "Server"
++msgstr "Servidor"
++
++msgid "Firewall zone"
++msgstr "Zona del cortafuegos"
++
++msgid "none"
++msgstr "ninguna"
++
++msgid "New client"
++msgstr "Nuevo cliente"
++
++msgid "Create the interface: %s appears in Network → Interfaces, in the wan firewall zone."
++msgstr "Cree la interfaz: %s aparecerá en «Red → Interfaces», en la zona del cortafuegos wan."
++
++msgid "Click Edit next to %s."
++msgstr "Haga clic en «Editar» junto a %s."
++
++msgid "On the General Settings tab click Load configuration…, choose the .conf file (in the AmneziaVPN app: share the connection in the AmneziaWG native format) and click Import settings."
++msgstr "En la pestaña «Configuración general» haga clic en Load configuration…, elija el archivo .conf (en la app AmneziaVPN: comparta la conexión en el formato AmneziaWG native format) y haga clic en Import settings."
++
++msgid "On the Peers tab edit the peer and turn on Route Allowed IPs: with AllowedIPs = 0.0.0.0/0 all traffic goes into the tunnel."
++msgstr "En la pestaña Peers edite el par y active Route Allowed IPs: con AllowedIPs = 0.0.0.0/0 todo el tráfico va por el túnel."
++
++msgid "Click Save & Apply."
++msgstr "Haga clic en «Guardar y aplicar»."
++
++msgid "Create interface %s"
++msgstr "Crear interfaz %s"
++
+diff --git a/package/network/config/luci-app-amneziawg-menu/po/fr/amneziawg-menu.po b/package/network/config/luci-app-amneziawg-menu/po/fr/amneziawg-menu.po
+new file mode 100644
+index 0000000000000000000000000000000000000000..f2d4731375a90979d2262fb5ec75e101dd8fd218
+--- /dev/null
++++ b/package/network/config/luci-app-amneziawg-menu/po/fr/amneziawg-menu.po
+@@ -0,0 +1,47 @@
++msgid ""
++msgstr ""
++"Content-Type: text/plain; charset=UTF-8\n"
++"Language: fr\n"
++
++msgid "AmneziaWG is set up as a network interface. Its settings are in Network → Interfaces, the handshakes and the traffic in Status → AmneziaWG."
++msgstr "AmneziaWG se configure comme une interface réseau. Ses réglages sont dans « Réseau → Interfaces », les handshakes et le trafic dans « État → AmneziaWG »."
++
++msgid "There are no AmneziaWG interfaces yet."
++msgstr "Il n’y a pas encore d’interface AmneziaWG."
++
++msgid "State"
++msgstr "État"
++
++msgid "Peers"
++msgstr "Pairs"
++
++msgid "Server"
++msgstr "Serveur"
++
++msgid "Firewall zone"
++msgstr "Zone du pare-feu"
++
++msgid "none"
++msgstr "aucune"
++
++msgid "New client"
++msgstr "Nouveau client"
++
++msgid "Create the interface: %s appears in Network → Interfaces, in the wan firewall zone."
++msgstr "Créez l’interface : %s apparaît dans « Réseau → Interfaces », dans la zone de pare-feu wan."
++
++msgid "Click Edit next to %s."
++msgstr "Cliquez sur « Éditer » à côté de %s."
++
++msgid "On the General Settings tab click Load configuration…, choose the .conf file (in the AmneziaVPN app: share the connection in the AmneziaWG native format) and click Import settings."
++msgstr "Dans l’onglet « Réglages généraux », cliquez sur Load configuration…, choisissez le fichier .conf (dans l’application AmneziaVPN : partagez la connexion au format AmneziaWG native format) et cliquez sur Import settings."
++
++msgid "On the Peers tab edit the peer and turn on Route Allowed IPs: with AllowedIPs = 0.0.0.0/0 all traffic goes into the tunnel."
++msgstr "Dans l’onglet Peers, modifiez le pair et activez Route Allowed IPs : avec AllowedIPs = 0.0.0.0/0, tout le trafic passe par le tunnel."
++
++msgid "Click Save & Apply."
++msgstr "Cliquez sur « Enregistrer et Appliquer »."
++
++msgid "Create interface %s"
++msgstr "Créer l’interface %s"
++
+diff --git a/package/network/config/luci-app-amneziawg-menu/po/pt_BR/amneziawg-menu.po b/package/network/config/luci-app-amneziawg-menu/po/pt_BR/amneziawg-menu.po
+new file mode 100644
+index 0000000000000000000000000000000000000000..41c55a31fa5547b877041691e5871d1663b1660d
+--- /dev/null
++++ b/package/network/config/luci-app-amneziawg-menu/po/pt_BR/amneziawg-menu.po
+@@ -0,0 +1,47 @@
++msgid ""
++msgstr ""
++"Content-Type: text/plain; charset=UTF-8\n"
++"Language: pt_BR\n"
++
++msgid "AmneziaWG is set up as a network interface. Its settings are in Network → Interfaces, the handshakes and the traffic in Status → AmneziaWG."
++msgstr "O AmneziaWG é configurado como uma interface de rede. As configurações ficam em “Rede → Interfaces”; os handshakes e o tráfego, em “Status → AmneziaWG”."
++
++msgid "There are no AmneziaWG interfaces yet."
++msgstr "Ainda não há interfaces AmneziaWG."
++
++msgid "State"
++msgstr "Estado"
++
++msgid "Peers"
++msgstr "Pares"
++
++msgid "Server"
++msgstr "Servidor"
++
++msgid "Firewall zone"
++msgstr "Zona do firewall"
++
++msgid "none"
++msgstr "nenhuma"
++
++msgid "New client"
++msgstr "Novo cliente"
++
++msgid "Create the interface: %s appears in Network → Interfaces, in the wan firewall zone."
++msgstr "Crie a interface: %s aparece em “Rede → Interfaces”, na zona de firewall wan."
++
++msgid "Click Edit next to %s."
++msgstr "Clique em “Editar” ao lado de %s."
++
++msgid "On the General Settings tab click Load configuration…, choose the .conf file (in the AmneziaVPN app: share the connection in the AmneziaWG native format) and click Import settings."
++msgstr "Na aba “Configurações gerais”, clique em Load configuration…, escolha o arquivo .conf (no app AmneziaVPN: compartilhe a conexão no formato AmneziaWG native format) e clique em Import settings."
++
++msgid "On the Peers tab edit the peer and turn on Route Allowed IPs: with AllowedIPs = 0.0.0.0/0 all traffic goes into the tunnel."
++msgstr "Na aba Peers, edite o par e ative Route Allowed IPs: com AllowedIPs = 0.0.0.0/0 todo o tráfego vai pelo túnel."
++
++msgid "Click Save & Apply."
++msgstr "Clique em “Salvar & Aplicar”."
++
++msgid "Create interface %s"
++msgstr "Criar interface %s"
++
+diff --git a/package/network/config/luci-app-amneziawg-menu/po/ru/amneziawg-menu.po b/package/network/config/luci-app-amneziawg-menu/po/ru/amneziawg-menu.po
+new file mode 100644
+index 0000000000000000000000000000000000000000..168ac262de2506fa86d5ed1984284e7155b74538
+--- /dev/null
++++ b/package/network/config/luci-app-amneziawg-menu/po/ru/amneziawg-menu.po
+@@ -0,0 +1,47 @@
++msgid ""
++msgstr ""
++"Content-Type: text/plain; charset=UTF-8\n"
++"Language: ru\n"
++
++msgid "AmneziaWG is set up as a network interface. Its settings are in Network → Interfaces, the handshakes and the traffic in Status → AmneziaWG."
++msgstr "AmneziaWG настраивается как сетевой интерфейс. Его настройки — в «Сеть → Интерфейсы», рукопожатия и трафик — в «Статус → AmneziaWG»."
++
++msgid "There are no AmneziaWG interfaces yet."
++msgstr "Интерфейсов AmneziaWG пока нет."
++
++msgid "State"
++msgstr "Состояние"
++
++msgid "Peers"
++msgstr "Пиры"
++
++msgid "Server"
++msgstr "Сервер"
++
++msgid "Firewall zone"
++msgstr "Зона межсетевого экрана"
++
++msgid "none"
++msgstr "нет"
++
++msgid "New client"
++msgstr "Новый клиент"
++
++msgid "Create the interface: %s appears in Network → Interfaces, in the wan firewall zone."
++msgstr "Создайте интерфейс: %s появится в «Сеть → Интерфейсы», в зоне межсетевого экрана wan."
++
++msgid "Click Edit next to %s."
++msgstr "Нажмите «Изменить» у %s."
++
++msgid "On the General Settings tab click Load configuration…, choose the .conf file (in the AmneziaVPN app: share the connection in the AmneziaWG native format) and click Import settings."
++msgstr "На вкладке «Основные настройки» нажмите Load configuration…, выберите файл .conf (в приложении AmneziaVPN: поделитесь подключением в формате AmneziaWG native format) и нажмите Import settings."
++
++msgid "On the Peers tab edit the peer and turn on Route Allowed IPs: with AllowedIPs = 0.0.0.0/0 all traffic goes into the tunnel."
++msgstr "На вкладке Peers откройте пир и включите Route Allowed IPs: с AllowedIPs = 0.0.0.0/0 в туннель пойдёт весь трафик."
++
++msgid "Click Save & Apply."
++msgstr "Нажмите «Сохранить и применить»."
++
++msgid "Create interface %s"
++msgstr "Создать интерфейс %s"
++
+diff --git a/package/network/config/luci-app-amneziawg-menu/po/templates/amneziawg-menu.pot b/package/network/config/luci-app-amneziawg-menu/po/templates/amneziawg-menu.pot
+new file mode 100644
+index 0000000000000000000000000000000000000000..659168b2ed399ea0019d3c7197b2af96eb41cf93
+--- /dev/null
++++ b/package/network/config/luci-app-amneziawg-menu/po/templates/amneziawg-menu.pot
+@@ -0,0 +1,45 @@
++msgid ""
++msgstr "Content-Type: text/plain; charset=UTF-8"
++
++msgid "AmneziaWG is set up as a network interface. Its settings are in Network → Interfaces, the handshakes and the traffic in Status → AmneziaWG."
++msgstr ""
++
++msgid "There are no AmneziaWG interfaces yet."
++msgstr ""
++
++msgid "State"
++msgstr ""
++
++msgid "Peers"
++msgstr ""
++
++msgid "Server"
++msgstr ""
++
++msgid "Firewall zone"
++msgstr ""
++
++msgid "none"
++msgstr ""
++
++msgid "New client"
++msgstr ""
++
++msgid "Create the interface: %s appears in Network → Interfaces, in the wan firewall zone."
++msgstr ""
++
++msgid "Click Edit next to %s."
++msgstr ""
++
++msgid "On the General Settings tab click Load configuration…, choose the .conf file (in the AmneziaVPN app: share the connection in the AmneziaWG native format) and click Import settings."
++msgstr ""
++
++msgid "On the Peers tab edit the peer and turn on Route Allowed IPs: with AllowedIPs = 0.0.0.0/0 all traffic goes into the tunnel."
++msgstr ""
++
++msgid "Click Save & Apply."
++msgstr ""
++
++msgid "Create interface %s"
++msgstr ""
++
+diff --git a/package/network/config/luci-app-amneziawg-menu/po/uk/amneziawg-menu.po b/package/network/config/luci-app-amneziawg-menu/po/uk/amneziawg-menu.po
+new file mode 100644
+index 0000000000000000000000000000000000000000..9263fd5d5704ba8dede23203bded2ed47de00382
+--- /dev/null
++++ b/package/network/config/luci-app-amneziawg-menu/po/uk/amneziawg-menu.po
+@@ -0,0 +1,47 @@
++msgid ""
++msgstr ""
++"Content-Type: text/plain; charset=UTF-8\n"
++"Language: uk\n"
++
++msgid "AmneziaWG is set up as a network interface. Its settings are in Network → Interfaces, the handshakes and the traffic in Status → AmneziaWG."
++msgstr "AmneziaWG налаштовується як мережевий інтерфейс. Його налаштування — у «Мережа → Інтерфейси», рукостискання і трафік — у «Стан → AmneziaWG»."
++
++msgid "There are no AmneziaWG interfaces yet."
++msgstr "Інтерфейсів AmneziaWG ще немає."
++
++msgid "State"
++msgstr "Стан"
++
++msgid "Peers"
++msgstr "Піри"
++
++msgid "Server"
++msgstr "Сервер"
++
++msgid "Firewall zone"
++msgstr "Зона брандмауера"
++
++msgid "none"
++msgstr "немає"
++
++msgid "New client"
++msgstr "Новий клієнт"
++
++msgid "Create the interface: %s appears in Network → Interfaces, in the wan firewall zone."
++msgstr "Створіть інтерфейс: %s з’явиться в «Мережа → Інтерфейси», у зоні брандмауера wan."
++
++msgid "Click Edit next to %s."
++msgstr "Натисніть «Редагувати» біля %s."
++
++msgid "On the General Settings tab click Load configuration…, choose the .conf file (in the AmneziaVPN app: share the connection in the AmneziaWG native format) and click Import settings."
++msgstr "На вкладці «Загальні налаштування» натисніть Load configuration…, виберіть файл .conf (у застосунку AmneziaVPN: поділіться підключенням у форматі AmneziaWG native format) і натисніть Import settings."
++
++msgid "On the Peers tab edit the peer and turn on Route Allowed IPs: with AllowedIPs = 0.0.0.0/0 all traffic goes into the tunnel."
++msgstr "На вкладці Peers відкрийте пір і увімкніть Route Allowed IPs: з AllowedIPs = 0.0.0.0/0 у тунель піде весь трафік."
++
++msgid "Click Save & Apply."
++msgstr "Натисніть «Зберегти і застосувати»."
++
++msgid "Create interface %s"
++msgstr "Створити інтерфейс %s"
++
+diff --git a/package/network/config/luci-app-amneziawg-menu/po/zh_Hans/amneziawg-menu.po b/package/network/config/luci-app-amneziawg-menu/po/zh_Hans/amneziawg-menu.po
+new file mode 100644
+index 0000000000000000000000000000000000000000..85880cd27d259b0e49dd1f8b0ab3dc1565f6ba64
+--- /dev/null
++++ b/package/network/config/luci-app-amneziawg-menu/po/zh_Hans/amneziawg-menu.po
+@@ -0,0 +1,47 @@
++msgid ""
++msgstr ""
++"Content-Type: text/plain; charset=UTF-8\n"
++"Language: zh_Hans\n"
++
++msgid "AmneziaWG is set up as a network interface. Its settings are in Network → Interfaces, the handshakes and the traffic in Status → AmneziaWG."
++msgstr "AmneziaWG 以网络接口的形式配置。其设置位于“网络 → 接口”，握手和流量位于“状态 → AmneziaWG”。"
++
++msgid "There are no AmneziaWG interfaces yet."
++msgstr "还没有 AmneziaWG 接口。"
++
++msgid "State"
++msgstr "状态"
++
++msgid "Peers"
++msgstr "对端"
++
++msgid "Server"
++msgstr "服务器"
++
++msgid "Firewall zone"
++msgstr "防火墙区域"
++
++msgid "none"
++msgstr "无"
++
++msgid "New client"
++msgstr "新客户端"
++
++msgid "Create the interface: %s appears in Network → Interfaces, in the wan firewall zone."
++msgstr "创建接口：%s 会出现在“网络 → 接口”中，位于 wan 防火墙区域。"
++
++msgid "Click Edit next to %s."
++msgstr "点击 %s 旁边的“编辑”。"
++
++msgid "On the General Settings tab click Load configuration…, choose the .conf file (in the AmneziaVPN app: share the connection in the AmneziaWG native format) and click Import settings."
++msgstr "在“通用设置”选项卡中点击 Load configuration…，选择 .conf 文件（在 AmneziaVPN 应用中以 AmneziaWG native format 格式分享连接），然后点击 Import settings。"
++
++msgid "On the Peers tab edit the peer and turn on Route Allowed IPs: with AllowedIPs = 0.0.0.0/0 all traffic goes into the tunnel."
++msgstr "在 Peers 选项卡中编辑对端并开启 Route Allowed IPs：AllowedIPs = 0.0.0.0/0 时所有流量都会进入隧道。"
++
++msgid "Click Save & Apply."
++msgstr "点击“保存并应用”。"
++
++msgid "Create interface %s"
++msgstr "创建接口 %s"
++
+diff --git a/package/network/config/luci-app-amneziawg-menu/root/usr/share/luci/menu.d/luci-app-amneziawg-menu.json b/package/network/config/luci-app-amneziawg-menu/root/usr/share/luci/menu.d/luci-app-amneziawg-menu.json
+new file mode 100644
+index 0000000000000000000000000000000000000000..3b45f60cff91cbacb2bac3a30a406aa2bf1e00dc
+--- /dev/null
++++ b/package/network/config/luci-app-amneziawg-menu/root/usr/share/luci/menu.d/luci-app-amneziawg-menu.json
+@@ -0,0 +1,13 @@
++{
++	"admin/services/amneziawg": {
++		"title": "AmneziaWG",
++		"order": 40,
++		"action": {
++			"type": "view",
++			"path": "amneziawg-menu/overview"
++		},
++		"depends": {
++			"acl": [ "luci-app-amneziawg-menu" ]
++		}
++	}
++}
+diff --git a/package/network/config/luci-app-amneziawg-menu/root/usr/share/rpcd/acl.d/luci-app-amneziawg-menu.json b/package/network/config/luci-app-amneziawg-menu/root/usr/share/rpcd/acl.d/luci-app-amneziawg-menu.json
+new file mode 100644
+index 0000000000000000000000000000000000000000..1e7d206a78d1148819ed38107c8d0c59a3aa26bf
+--- /dev/null
++++ b/package/network/config/luci-app-amneziawg-menu/root/usr/share/rpcd/acl.d/luci-app-amneziawg-menu.json
+@@ -0,0 +1,11 @@
++{
++	"luci-app-amneziawg-menu": {
++		"description": "Grant access to the AmneziaWG interface list",
++		"read": {
++			"uci": [ "network", "firewall" ]
++		},
++		"write": {
++			"uci": [ "network", "firewall" ]
++		}
++	}
++}
+diff --git a/package/network/config/luci-app-an7552-npu/Makefile b/package/network/config/luci-app-an7552-npu/Makefile
+new file mode 100644
+index 0000000000000000000000000000000000000000..68c43338f6a29588112750f77acb91b92b00ff26
+--- /dev/null
++++ b/package/network/config/luci-app-an7552-npu/Makefile
+@@ -0,0 +1,17 @@
++# SPDX-License-Identifier: GPL-2.0-only
++
++include $(TOPDIR)/rules.mk
++
++PKG_NAME:=luci-app-an7552-npu
++PKG_VERSION:=1
++PKG_RELEASE:=7
++PKG_LICENSE:=GPL-2.0-only
++
++LUCI_TITLE:=LuCI switch for the AN7552 Wi-Fi NPU offload
++LUCI_DESCRIPTION:=Turns the AN7552 NPU Wi-Fi offload of the mt7996e driver on or off
++LUCI_DEPENDS:=+luci-base +kmod-mt7996e
++LUCI_PKGARCH:=all
++
++include $(TOPDIR)/feeds/luci/luci.mk
++
++# call BuildPackage - OpenWrt buildroot signature
+diff --git a/package/network/config/luci-app-an7552-npu/htdocs/luci-static/resources/view/an7552-npu.js b/package/network/config/luci-app-an7552-npu/htdocs/luci-static/resources/view/an7552-npu.js
+new file mode 100644
+index 0000000000000000000000000000000000000000..07e90ec8942dfaa4ea8c3def427cc43f3b1e470f
+--- /dev/null
++++ b/package/network/config/luci-app-an7552-npu/htdocs/luci-static/resources/view/an7552-npu.js
+@@ -0,0 +1,62 @@
++'use strict';
++'require view';
++'require form';
++
++return view.extend({
++	render: function() {
++		var m, s, o;
++
++		m = new form.Map('an7552-npu', _('Advanced settings'));
++
++		s = m.section(form.NamedSection, 'settings', 'npu', _('Wi-Fi NPU acceleration'),
++			_('With the NPU on, traffic between Wi-Fi and the wired ports is forwarded in hardware at up to about 1.9 Gbit/s. Traffic that the router itself processes (VPN such as AmneziaWG or Xray, zapret, file sharing and other services on the router) then reaches the CPU at about 450 Mbit/s.') + '<br /><br />' +
++			_('With the NPU off, all Wi-Fi traffic goes through the CPU: about 1.1 Gbit/s between Wi-Fi and the wired ports, but up to about 900 Mbit/s for traffic of the router itself.') + '<br /><br />' +
++			_('Turn the NPU off for the fastest VPN on this router: AmneziaWG gives about 250 Mbit/s without it and about 210 Mbit/s with it. Keep it on otherwise. Applying a change restarts Wi-Fi for a few seconds.'));
++
++		o = s.option(form.Flag, 'enabled', _('Use the NPU'),
++			_('On: fastest forwarding between Wi-Fi and the wired ports. Off: fastest VPN and router services over Wi-Fi.'));
++		o.default = o.enabled;
++		o.rmempty = false;
++
++		s = m.section(form.NamedSection, 'wifi', 'wifi', _('Wi-Fi latency'));
++
++		o = s.option(form.Flag, 'gaming', _('Gaming mode'),
++			_('Lower ping while someone downloads. On: other devices keep a ping of about 8 ms during a download. Off: 16-20 ms, but peak download speed is about 10% higher.'));
++		o.default = o.disabled;
++		o.rmempty = false;
++
++		s = m.section(form.NamedSection, 'pppoe', 'pppoe', _('PPPoE'),
++			_('Hardware routing offload cannot send a packet larger than the PPPoE MTU and leaves it to the CPU, which forwards only about 200-300 Mbit/s. The router therefore lowers the TCP segment size (MSS) of every connection through PPPoE to this value. 1452 fits the usual PPPoE MTU of 1492; use 1460 for an MTU of 1500.') + '<br /><br />' +
++			_('Empty: only the MSS clamping of the firewall zone, which takes the size from the routes and misses connections that pbr or mwan3 send through PPPoE.'));
++
++		o = s.option(form.Value, 'mss', _('TCP MSS'),
++			_('From 536 to 1460. IPv6 connections get 20 bytes less.'));
++		o.datatype = 'range(536,1460)';
++		o.placeholder = _('off');
++
++		s = m.section(form.NamedSection, 'mlo', 'mlo', _('Wi-Fi 7 MLO'),
++			_('A separate network for Wi-Fi 7 devices on 2.4 and 5 GHz at once (Multi-Link Operation). Such a device stays connected over both bands and keeps working on 2.4 GHz if 5 GHz drops. While the MLO network is on, all networks of the router use 40 MHz on 2.4 GHz and 160 MHz on 5 GHz (channels 36-64).') + '<br /><br />' +
++			_('The network uses WPA3 only. Change it here only: the router rebuilds it from these settings and removes it when MLO is off.'));
++
++		o = s.option(form.Flag, 'enabled', _('Enable MLO network'));
++		o.default = o.disabled;
++		o.rmempty = false;
++
++		o = s.option(form.Value, 'ssid', _('Network name (SSID)'));
++		o.datatype = 'maxlength(32)';
++		o.depends('enabled', '1');
++		o.validate = function(section_id, value) {
++			return value ? true : _('Expecting: non-empty value');
++		};
++
++		o = s.option(form.Value, 'key', _('Password'));
++		o.password = true;
++		o.datatype = 'wpakey';
++		o.depends('enabled', '1');
++		o.validate = function(section_id, value) {
++			return (value && value.length >= 8) ? true : _('At least 8 characters');
++		};
++
++		return m.render();
++	}
++});
+diff --git a/package/network/config/luci-app-an7552-npu/po/de/an7552-npu.po b/package/network/config/luci-app-an7552-npu/po/de/an7552-npu.po
+new file mode 100644
+index 0000000000000000000000000000000000000000..a0c1ceb4a4d16d869e8b2128b22af529b697d78e
+--- /dev/null
++++ b/package/network/config/luci-app-an7552-npu/po/de/an7552-npu.po
+@@ -0,0 +1,80 @@
++msgid ""
++msgstr ""
++"Content-Type: text/plain; charset=UTF-8\n"
++"Language: de\n"
++
++msgid "Advanced settings"
++msgstr "Erweiterte Einstellungen"
++
++msgid "Wi-Fi NPU acceleration"
++msgstr "WLAN-Beschleunigung durch die NPU"
++
++msgid "With the NPU on, traffic between Wi-Fi and the wired ports is forwarded in hardware at up to about 1.9 Gbit/s. Traffic that the router itself processes (VPN such as AmneziaWG or Xray, zapret, file sharing and other services on the router) then reaches the CPU at about 450 Mbit/s."
++msgstr "Mit eingeschalteter NPU wird der Verkehr zwischen WLAN und den LAN-Ports in Hardware weitergeleitet, mit bis zu etwa 1,9 Gbit/s. Verkehr, den der Router selbst verarbeitet (VPN wie AmneziaWG oder Xray, zapret, Dateifreigaben und andere Dienste auf dem Router), erreicht die CPU dann mit etwa 450 Mbit/s."
++
++msgid "With the NPU off, all Wi-Fi traffic goes through the CPU: about 1.1 Gbit/s between Wi-Fi and the wired ports, but up to about 900 Mbit/s for traffic of the router itself."
++msgstr "Mit ausgeschalteter NPU läuft der gesamte WLAN-Verkehr über die CPU: etwa 1,1 Gbit/s zwischen WLAN und den LAN-Ports, dafür bis zu etwa 900 Mbit/s für den Verkehr des Routers selbst."
++
++msgid "Turn the NPU off for the fastest VPN on this router: AmneziaWG gives about 250 Mbit/s without it and about 210 Mbit/s with it. Keep it on otherwise. Applying a change restarts Wi-Fi for a few seconds."
++msgstr "Schalten Sie die NPU für das schnellste VPN auf diesem Router aus: AmneziaWG erreicht ohne sie etwa 250 Mbit/s, mit ihr etwa 210 Mbit/s. Sonst lassen Sie sie eingeschaltet. Beim Übernehmen einer Änderung startet das WLAN für einige Sekunden neu."
++
++msgid "Use the NPU"
++msgstr "NPU verwenden"
++
++msgid "On: fastest forwarding between Wi-Fi and the wired ports. Off: fastest VPN and router services over Wi-Fi."
++msgstr "Ein: schnellste Weiterleitung zwischen WLAN und den LAN-Ports. Aus: schnellstes VPN und schnellste Router-Dienste über WLAN."
++
++msgid "Wi-Fi latency"
++msgstr "WLAN-Latenz"
++
++msgid "Gaming mode"
++msgstr "Spielemodus"
++
++msgid "Lower ping while someone downloads. On: other devices keep a ping of about 8 ms during a download. Off: 16-20 ms, but peak download speed is about 10% higher."
++msgstr "Niedrigerer Ping, während jemand herunterlädt. Ein: andere Geräte behalten während eines Downloads einen Ping von etwa 8 ms. Aus: 16–20 ms, dafür ist die maximale Download-Geschwindigkeit etwa 10 % höher."
++
++msgid "Grant access to the AN7552 NPU switch"
++msgstr "Zugriff auf den Schalter der AN7552-NPU gewähren"
++
++
++msgid "PPPoE"
++msgstr "PPPoE"
++
++msgid "Hardware routing offload cannot send a packet larger than the PPPoE MTU and leaves it to the CPU, which forwards only about 200-300 Mbit/s. The router therefore lowers the TCP segment size (MSS) of every connection through PPPoE to this value. 1452 fits the usual PPPoE MTU of 1492; use 1460 for an MTU of 1500."
++msgstr "Die Hardware-Routing-Beschleunigung kann kein Paket senden, das größer als die PPPoE-MTU ist, und überlässt es der CPU, die nur etwa 200–300 Mbit/s weiterleitet. Deshalb senkt der Router die TCP-Segmentgröße (MSS) jeder Verbindung über PPPoE auf diesen Wert. 1452 passt zur üblichen PPPoE-MTU von 1492; bei einer MTU von 1500 verwenden Sie 1460."
++
++msgid "Empty: only the MSS clamping of the firewall zone, which takes the size from the routes and misses connections that pbr or mwan3 send through PPPoE."
++msgstr "Leer: nur die MSS-Begrenzung der Firewall-Zone. Sie ermittelt die Größe aus den Routen und erfasst keine Verbindungen, die pbr oder mwan3 über PPPoE leiten."
++
++msgid "TCP MSS"
++msgstr "TCP-MSS"
++
++msgid "From 536 to 1460. IPv6 connections get 20 bytes less."
++msgstr "Von 536 bis 1460. IPv6-Verbindungen erhalten 20 Byte weniger."
++
++msgid "off"
++msgstr "aus"
++
++msgid "Wi-Fi 7 MLO"
++msgstr "Wi-Fi 7 MLO"
++
++msgid "A separate network for Wi-Fi 7 devices on 2.4 and 5 GHz at once (Multi-Link Operation). Such a device stays connected over both bands and keeps working on 2.4 GHz if 5 GHz drops. While the MLO network is on, all networks of the router use 40 MHz on 2.4 GHz and 160 MHz on 5 GHz (channels 36-64)."
++msgstr "Ein eigenes Netz für Wi-Fi-7-Geräte auf 2,4 und 5 GHz gleichzeitig (Multi-Link Operation). Ein solches Gerät bleibt über beide Bänder verbunden und arbeitet auf 2,4 GHz weiter, wenn 5 GHz ausfällt. Solange das MLO-Netz aktiv ist, arbeiten alle Netze des Routers auf 2,4 GHz mit 40 MHz und auf 5 GHz mit 160 MHz (Kanäle 36–64)."
++
++msgid "The network uses WPA3 only. Change it here only: the router rebuilds it from these settings and removes it when MLO is off."
++msgstr "Das Netz verwendet nur WPA3. Ändern Sie es nur hier: Der Router baut es aus diesen Einstellungen auf und entfernt es, wenn MLO aus ist."
++
++msgid "Enable MLO network"
++msgstr "MLO-Netz aktivieren"
++
++msgid "Network name (SSID)"
++msgstr "Netzname (SSID)"
++
++msgid "Expecting: non-empty value"
++msgstr "Wert erforderlich"
++
++msgid "Password"
++msgstr "Passwort"
++
++msgid "At least 8 characters"
++msgstr "Mindestens 8 Zeichen"
+diff --git a/package/network/config/luci-app-an7552-npu/po/es/an7552-npu.po b/package/network/config/luci-app-an7552-npu/po/es/an7552-npu.po
+new file mode 100644
+index 0000000000000000000000000000000000000000..c631ca0af8d0e6ec0552ca3b35580f392b1f06a1
+--- /dev/null
++++ b/package/network/config/luci-app-an7552-npu/po/es/an7552-npu.po
+@@ -0,0 +1,80 @@
++msgid ""
++msgstr ""
++"Content-Type: text/plain; charset=UTF-8\n"
++"Language: es\n"
++
++msgid "Advanced settings"
++msgstr "Ajustes avanzados"
++
++msgid "Wi-Fi NPU acceleration"
++msgstr "Aceleración de Wi-Fi por NPU"
++
++msgid "With the NPU on, traffic between Wi-Fi and the wired ports is forwarded in hardware at up to about 1.9 Gbit/s. Traffic that the router itself processes (VPN such as AmneziaWG or Xray, zapret, file sharing and other services on the router) then reaches the CPU at about 450 Mbit/s."
++msgstr "Con la NPU activada, el tráfico entre el Wi-Fi y los puertos cableados se reenvía por hardware a hasta unos 1,9 Gbit/s. El tráfico que procesa el propio router (VPN como AmneziaWG o Xray, zapret, archivos compartidos y otros servicios del router) llega entonces a la CPU a unos 450 Mbit/s."
++
++msgid "With the NPU off, all Wi-Fi traffic goes through the CPU: about 1.1 Gbit/s between Wi-Fi and the wired ports, but up to about 900 Mbit/s for traffic of the router itself."
++msgstr "Con la NPU desactivada, todo el tráfico Wi-Fi pasa por la CPU: unos 1,1 Gbit/s entre el Wi-Fi y los puertos cableados, pero hasta unos 900 Mbit/s para el tráfico del propio router."
++
++msgid "Turn the NPU off for the fastest VPN on this router: AmneziaWG gives about 250 Mbit/s without it and about 210 Mbit/s with it. Keep it on otherwise. Applying a change restarts Wi-Fi for a few seconds."
++msgstr "Desactive la NPU para la VPN más rápida en este router: AmneziaWG da unos 250 Mbit/s sin ella y unos 210 Mbit/s con ella. En otros casos manténgala activada. Al aplicar un cambio, el Wi-Fi se reinicia durante unos segundos."
++
++msgid "Use the NPU"
++msgstr "Usar la NPU"
++
++msgid "On: fastest forwarding between Wi-Fi and the wired ports. Off: fastest VPN and router services over Wi-Fi."
++msgstr "Activado: reenvío más rápido entre el Wi-Fi y los puertos cableados. Desactivado: VPN y servicios del router más rápidos por Wi-Fi."
++
++msgid "Wi-Fi latency"
++msgstr "Latencia Wi-Fi"
++
++msgid "Gaming mode"
++msgstr "Modo juego"
++
++msgid "Lower ping while someone downloads. On: other devices keep a ping of about 8 ms during a download. Off: 16-20 ms, but peak download speed is about 10% higher."
++msgstr "Menos ping mientras alguien descarga. Activado: los demás dispositivos mantienen un ping de unos 8 ms durante una descarga. Desactivado: 16–20 ms, pero la velocidad máxima de descarga es un 10 % mayor."
++
++msgid "Grant access to the AN7552 NPU switch"
++msgstr "Conceder acceso al interruptor de la NPU AN7552"
++
++
++msgid "PPPoE"
++msgstr "PPPoE"
++
++msgid "Hardware routing offload cannot send a packet larger than the PPPoE MTU and leaves it to the CPU, which forwards only about 200-300 Mbit/s. The router therefore lowers the TCP segment size (MSS) of every connection through PPPoE to this value. 1452 fits the usual PPPoE MTU of 1492; use 1460 for an MTU of 1500."
++msgstr "La aceleración por hardware del enrutamiento no puede enviar un paquete mayor que la MTU de PPPoE y se lo deja a la CPU, que solo reenvía unos 200-300 Mbit/s. Por eso el router reduce el tamaño de segmento TCP (MSS) de todas las conexiones por PPPoE a este valor. 1452 corresponde a la MTU habitual de PPPoE de 1492; con una MTU de 1500 use 1460."
++
++msgid "Empty: only the MSS clamping of the firewall zone, which takes the size from the routes and misses connections that pbr or mwan3 send through PPPoE."
++msgstr "Vacío: solo la limitación de MSS de la zona del cortafuegos, que toma el tamaño de las rutas y no cubre las conexiones que pbr o mwan3 envían por PPPoE."
++
++msgid "TCP MSS"
++msgstr "MSS de TCP"
++
++msgid "From 536 to 1460. IPv6 connections get 20 bytes less."
++msgstr "De 536 a 1460. Las conexiones IPv6 reciben 20 bytes menos."
++
++msgid "off"
++msgstr "desactivado"
++
++msgid "Wi-Fi 7 MLO"
++msgstr "Wi-Fi 7 MLO"
++
++msgid "A separate network for Wi-Fi 7 devices on 2.4 and 5 GHz at once (Multi-Link Operation). Such a device stays connected over both bands and keeps working on 2.4 GHz if 5 GHz drops. While the MLO network is on, all networks of the router use 40 MHz on 2.4 GHz and 160 MHz on 5 GHz (channels 36-64)."
++msgstr "Una red aparte para dispositivos Wi-Fi 7 en 2,4 y 5 GHz a la vez (Multi-Link Operation). Un dispositivo así permanece conectado por ambas bandas y sigue funcionando en 2,4 GHz si se pierde 5 GHz. Mientras la red MLO está activa, todas las redes del router usan 40 MHz en 2,4 GHz y 160 MHz en 5 GHz (canales 36–64)."
++
++msgid "The network uses WPA3 only. Change it here only: the router rebuilds it from these settings and removes it when MLO is off."
++msgstr "La red solo usa WPA3. Cámbiela solo aquí: el router la crea a partir de estos ajustes y la elimina cuando MLO está desactivado."
++
++msgid "Enable MLO network"
++msgstr "Activar la red MLO"
++
++msgid "Network name (SSID)"
++msgstr "Nombre de red (SSID)"
++
++msgid "Expecting: non-empty value"
++msgstr "Se necesita un valor"
++
++msgid "Password"
++msgstr "Contraseña"
++
++msgid "At least 8 characters"
++msgstr "Al menos 8 caracteres"
+diff --git a/package/network/config/luci-app-an7552-npu/po/fr/an7552-npu.po b/package/network/config/luci-app-an7552-npu/po/fr/an7552-npu.po
+new file mode 100644
+index 0000000000000000000000000000000000000000..da8fff6026bbd8332858e79c6f81a092192a5fb0
+--- /dev/null
++++ b/package/network/config/luci-app-an7552-npu/po/fr/an7552-npu.po
+@@ -0,0 +1,80 @@
++msgid ""
++msgstr ""
++"Content-Type: text/plain; charset=UTF-8\n"
++"Language: fr\n"
++
++msgid "Advanced settings"
++msgstr "Paramètres avancés"
++
++msgid "Wi-Fi NPU acceleration"
++msgstr "Accélération Wi-Fi par la NPU"
++
++msgid "With the NPU on, traffic between Wi-Fi and the wired ports is forwarded in hardware at up to about 1.9 Gbit/s. Traffic that the router itself processes (VPN such as AmneziaWG or Xray, zapret, file sharing and other services on the router) then reaches the CPU at about 450 Mbit/s."
++msgstr "NPU activée, le trafic entre le Wi-Fi et les ports filaires est transféré par le matériel jusqu’à environ 1,9 Gbit/s. Le trafic traité par le routeur lui-même (VPN comme AmneziaWG ou Xray, zapret, partage de fichiers et autres services du routeur) atteint alors le CPU à environ 450 Mbit/s."
++
++msgid "With the NPU off, all Wi-Fi traffic goes through the CPU: about 1.1 Gbit/s between Wi-Fi and the wired ports, but up to about 900 Mbit/s for traffic of the router itself."
++msgstr "NPU désactivée, tout le trafic Wi-Fi passe par le CPU : environ 1,1 Gbit/s entre le Wi-Fi et les ports filaires, mais jusqu’à environ 900 Mbit/s pour le trafic du routeur lui-même."
++
++msgid "Turn the NPU off for the fastest VPN on this router: AmneziaWG gives about 250 Mbit/s without it and about 210 Mbit/s with it. Keep it on otherwise. Applying a change restarts Wi-Fi for a few seconds."
++msgstr "Désactivez la NPU pour le VPN le plus rapide sur ce routeur : AmneziaWG atteint environ 250 Mbit/s sans elle et environ 210 Mbit/s avec elle. Sinon, laissez-la activée. L’application d’une modification redémarre le Wi-Fi pendant quelques secondes."
++
++msgid "Use the NPU"
++msgstr "Utiliser la NPU"
++
++msgid "On: fastest forwarding between Wi-Fi and the wired ports. Off: fastest VPN and router services over Wi-Fi."
++msgstr "Activé : transfert le plus rapide entre le Wi-Fi et les ports filaires. Désactivé : VPN et services du routeur les plus rapides en Wi-Fi."
++
++msgid "Wi-Fi latency"
++msgstr "Latence Wi-Fi"
++
++msgid "Gaming mode"
++msgstr "Mode jeu"
++
++msgid "Lower ping while someone downloads. On: other devices keep a ping of about 8 ms during a download. Off: 16-20 ms, but peak download speed is about 10% higher."
++msgstr "Ping plus faible pendant qu’un appareil télécharge. Activé : les autres appareils gardent un ping d’environ 8 ms pendant un téléchargement. Désactivé : 16–20 ms, mais le débit maximal de téléchargement est environ 10 % plus élevé."
++
++msgid "Grant access to the AN7552 NPU switch"
++msgstr "Accorder l’accès à l’interrupteur de la NPU AN7552"
++
++
++msgid "PPPoE"
++msgstr "PPPoE"
++
++msgid "Hardware routing offload cannot send a packet larger than the PPPoE MTU and leaves it to the CPU, which forwards only about 200-300 Mbit/s. The router therefore lowers the TCP segment size (MSS) of every connection through PPPoE to this value. 1452 fits the usual PPPoE MTU of 1492; use 1460 for an MTU of 1500."
++msgstr "L'accélération matérielle du routage ne peut pas envoyer un paquet plus grand que la MTU PPPoE et le laisse au processeur, qui ne transmet qu'environ 200-300 Mbit/s. Le routeur réduit donc la taille de segment TCP (MSS) de toutes les connexions via PPPoE à cette valeur. 1452 convient à la MTU PPPoE habituelle de 1492 ; pour une MTU de 1500, utilisez 1460."
++
++msgid "Empty: only the MSS clamping of the firewall zone, which takes the size from the routes and misses connections that pbr or mwan3 send through PPPoE."
++msgstr "Vide : uniquement la limitation MSS de la zone du pare-feu, qui déduit la taille des routes et ne couvre pas les connexions que pbr ou mwan3 envoient via PPPoE."
++
++msgid "TCP MSS"
++msgstr "MSS TCP"
++
++msgid "From 536 to 1460. IPv6 connections get 20 bytes less."
++msgstr "De 536 à 1460. Les connexions IPv6 reçoivent 20 octets de moins."
++
++msgid "off"
++msgstr "désactivé"
++
++msgid "Wi-Fi 7 MLO"
++msgstr "Wi-Fi 7 MLO"
++
++msgid "A separate network for Wi-Fi 7 devices on 2.4 and 5 GHz at once (Multi-Link Operation). Such a device stays connected over both bands and keeps working on 2.4 GHz if 5 GHz drops. While the MLO network is on, all networks of the router use 40 MHz on 2.4 GHz and 160 MHz on 5 GHz (channels 36-64)."
++msgstr "Un réseau séparé pour les appareils Wi-Fi 7 sur 2,4 et 5 GHz à la fois (Multi-Link Operation). Un tel appareil reste connecté sur les deux bandes et continue à fonctionner en 2,4 GHz si le 5 GHz est perdu. Tant que le réseau MLO est actif, tous les réseaux du routeur utilisent 40 MHz en 2,4 GHz et 160 MHz en 5 GHz (canaux 36–64)."
++
++msgid "The network uses WPA3 only. Change it here only: the router rebuilds it from these settings and removes it when MLO is off."
++msgstr "Le réseau utilise uniquement WPA3. Modifiez-le uniquement ici : le routeur le construit à partir de ces réglages et le supprime quand MLO est désactivé."
++
++msgid "Enable MLO network"
++msgstr "Activer le réseau MLO"
++
++msgid "Network name (SSID)"
++msgstr "Nom du réseau (SSID)"
++
++msgid "Expecting: non-empty value"
++msgstr "Valeur requise"
++
++msgid "Password"
++msgstr "Mot de passe"
++
++msgid "At least 8 characters"
++msgstr "Au moins 8 caractères"
+diff --git a/package/network/config/luci-app-an7552-npu/po/pt_BR/an7552-npu.po b/package/network/config/luci-app-an7552-npu/po/pt_BR/an7552-npu.po
+new file mode 100644
+index 0000000000000000000000000000000000000000..69d79973f630af55e11109ad5e111d9ea78095fa
+--- /dev/null
++++ b/package/network/config/luci-app-an7552-npu/po/pt_BR/an7552-npu.po
+@@ -0,0 +1,80 @@
++msgid ""
++msgstr ""
++"Content-Type: text/plain; charset=UTF-8\n"
++"Language: pt_BR\n"
++
++msgid "Advanced settings"
++msgstr "Configurações avançadas"
++
++msgid "Wi-Fi NPU acceleration"
++msgstr "Aceleração do Wi-Fi pela NPU"
++
++msgid "With the NPU on, traffic between Wi-Fi and the wired ports is forwarded in hardware at up to about 1.9 Gbit/s. Traffic that the router itself processes (VPN such as AmneziaWG or Xray, zapret, file sharing and other services on the router) then reaches the CPU at about 450 Mbit/s."
++msgstr "Com a NPU ligada, o tráfego entre o Wi-Fi e as portas cabeadas é encaminhado por hardware a até cerca de 1,9 Gbit/s. O tráfego processado pelo próprio roteador (VPN como AmneziaWG ou Xray, zapret, compartilhamento de arquivos e outros serviços do roteador) chega então à CPU a cerca de 450 Mbit/s."
++
++msgid "With the NPU off, all Wi-Fi traffic goes through the CPU: about 1.1 Gbit/s between Wi-Fi and the wired ports, but up to about 900 Mbit/s for traffic of the router itself."
++msgstr "Com a NPU desligada, todo o tráfego Wi-Fi passa pela CPU: cerca de 1,1 Gbit/s entre o Wi-Fi e as portas cabeadas, mas até cerca de 900 Mbit/s para o tráfego do próprio roteador."
++
++msgid "Turn the NPU off for the fastest VPN on this router: AmneziaWG gives about 250 Mbit/s without it and about 210 Mbit/s with it. Keep it on otherwise. Applying a change restarts Wi-Fi for a few seconds."
++msgstr "Desligue a NPU para a VPN mais rápida neste roteador: o AmneziaWG dá cerca de 250 Mbit/s sem ela e cerca de 210 Mbit/s com ela. Nos demais casos, mantenha-a ligada. Ao aplicar uma alteração, o Wi-Fi reinicia por alguns segundos."
++
++msgid "Use the NPU"
++msgstr "Usar a NPU"
++
++msgid "On: fastest forwarding between Wi-Fi and the wired ports. Off: fastest VPN and router services over Wi-Fi."
++msgstr "Ligado: encaminhamento mais rápido entre o Wi-Fi e as portas cabeadas. Desligado: VPN e serviços do roteador mais rápidos pelo Wi-Fi."
++
++msgid "Wi-Fi latency"
++msgstr "Latência do Wi-Fi"
++
++msgid "Gaming mode"
++msgstr "Modo jogo"
++
++msgid "Lower ping while someone downloads. On: other devices keep a ping of about 8 ms during a download. Off: 16-20 ms, but peak download speed is about 10% higher."
++msgstr "Ping menor enquanto alguém baixa arquivos. Ligado: os outros dispositivos mantêm um ping de cerca de 8 ms durante um download. Desligado: 16–20 ms, mas a velocidade máxima de download é cerca de 10% maior."
++
++msgid "Grant access to the AN7552 NPU switch"
++msgstr "Conceder acesso ao interruptor da NPU AN7552"
++
++
++msgid "PPPoE"
++msgstr "PPPoE"
++
++msgid "Hardware routing offload cannot send a packet larger than the PPPoE MTU and leaves it to the CPU, which forwards only about 200-300 Mbit/s. The router therefore lowers the TCP segment size (MSS) of every connection through PPPoE to this value. 1452 fits the usual PPPoE MTU of 1492; use 1460 for an MTU of 1500."
++msgstr "A aceleração de roteamento por hardware não consegue enviar um pacote maior que a MTU do PPPoE e o deixa para a CPU, que encaminha apenas cerca de 200-300 Mbit/s. Por isso o roteador reduz o tamanho de segmento TCP (MSS) de todas as conexões via PPPoE para este valor. 1452 serve para a MTU PPPoE usual de 1492; para MTU 1500 use 1460."
++
++msgid "Empty: only the MSS clamping of the firewall zone, which takes the size from the routes and misses connections that pbr or mwan3 send through PPPoE."
++msgstr "Vazio: apenas a limitação de MSS da zona do firewall, que obtém o tamanho das rotas e não cobre conexões que o pbr ou o mwan3 enviam pelo PPPoE."
++
++msgid "TCP MSS"
++msgstr "MSS do TCP"
++
++msgid "From 536 to 1460. IPv6 connections get 20 bytes less."
++msgstr "De 536 a 1460. Conexões IPv6 recebem 20 bytes a menos."
++
++msgid "off"
++msgstr "desligado"
++
++msgid "Wi-Fi 7 MLO"
++msgstr "Wi-Fi 7 MLO"
++
++msgid "A separate network for Wi-Fi 7 devices on 2.4 and 5 GHz at once (Multi-Link Operation). Such a device stays connected over both bands and keeps working on 2.4 GHz if 5 GHz drops. While the MLO network is on, all networks of the router use 40 MHz on 2.4 GHz and 160 MHz on 5 GHz (channels 36-64)."
++msgstr "Uma rede separada para dispositivos Wi-Fi 7 em 2,4 e 5 GHz ao mesmo tempo (Multi-Link Operation). Esse dispositivo fica conectado pelas duas bandas e continua funcionando em 2,4 GHz se o 5 GHz cair. Enquanto a rede MLO está ligada, todas as redes do roteador usam 40 MHz em 2,4 GHz e 160 MHz em 5 GHz (canais 36–64)."
++
++msgid "The network uses WPA3 only. Change it here only: the router rebuilds it from these settings and removes it when MLO is off."
++msgstr "A rede usa somente WPA3. Altere-a apenas aqui: o roteador a monta a partir destas configurações e a remove quando o MLO está desligado."
++
++msgid "Enable MLO network"
++msgstr "Ativar a rede MLO"
++
++msgid "Network name (SSID)"
++msgstr "Nome da rede (SSID)"
++
++msgid "Expecting: non-empty value"
++msgstr "É necessário um valor"
++
++msgid "Password"
++msgstr "Senha"
++
++msgid "At least 8 characters"
++msgstr "Pelo menos 8 caracteres"
+diff --git a/package/network/config/luci-app-an7552-npu/po/ru/an7552-npu.po b/package/network/config/luci-app-an7552-npu/po/ru/an7552-npu.po
+new file mode 100644
+index 0000000000000000000000000000000000000000..a34e42c42d5840d1701e90ae323db385a69e0784
+--- /dev/null
++++ b/package/network/config/luci-app-an7552-npu/po/ru/an7552-npu.po
+@@ -0,0 +1,80 @@
++msgid ""
++msgstr ""
++"Content-Type: text/plain; charset=UTF-8\n"
++"Language: ru\n"
++
++msgid "Advanced settings"
++msgstr "Дополнительные настройки"
++
++msgid "Wi-Fi NPU acceleration"
++msgstr "Ускорение Wi-Fi через NPU"
++
++msgid "With the NPU on, traffic between Wi-Fi and the wired ports is forwarded in hardware at up to about 1.9 Gbit/s. Traffic that the router itself processes (VPN such as AmneziaWG or Xray, zapret, file sharing and other services on the router) then reaches the CPU at about 450 Mbit/s."
++msgstr "Когда NPU включён, трафик между Wi-Fi и проводными портами пересылается аппаратно, со скоростью примерно до 1,9 Гбит/с. Трафик, который обрабатывает сам роутер (VPN — AmneziaWG или Xray, zapret, общий доступ к файлам и другие службы на роутере), доходит до процессора примерно на 450 Мбит/с."
++
++msgid "With the NPU off, all Wi-Fi traffic goes through the CPU: about 1.1 Gbit/s between Wi-Fi and the wired ports, but up to about 900 Mbit/s for traffic of the router itself."
++msgstr "Когда NPU выключен, весь трафик Wi-Fi идёт через процессор: примерно 1,1 Гбит/с между Wi-Fi и проводными портами, зато до ~900 Мбит/с для трафика самого роутера."
++
++msgid "Turn the NPU off for the fastest VPN on this router: AmneziaWG gives about 250 Mbit/s without it and about 210 Mbit/s with it. Keep it on otherwise. Applying a change restarts Wi-Fi for a few seconds."
++msgstr "Выключите NPU ради самого быстрого VPN на этом роутере: AmneziaWG без него даёт около 250 Мбит/с, с ним — около 210 Мбит/с. В остальных случаях оставьте его включённым. При применении изменения Wi-Fi перезапустится на несколько секунд."
++
++msgid "Use the NPU"
++msgstr "Использовать NPU"
++
++msgid "On: fastest forwarding between Wi-Fi and the wired ports. Off: fastest VPN and router services over Wi-Fi."
++msgstr "Включено: самая быстрая пересылка между Wi-Fi и проводными портами. Выключено: самые быстрые VPN и службы роутера по Wi-Fi."
++
++msgid "Wi-Fi latency"
++msgstr "Задержка Wi-Fi"
++
++msgid "Gaming mode"
++msgstr "Игровой режим"
++
++msgid "Lower ping while someone downloads. On: other devices keep a ping of about 8 ms during a download. Off: 16-20 ms, but peak download speed is about 10% higher."
++msgstr "Меньше пинг, пока кто-то качает. Включено: во время закачки пинг у остальных устройств около 8 мс. Выключено: 16–20 мс, зато максимальная скорость скачивания примерно на 10% выше."
++
++msgid "Grant access to the AN7552 NPU switch"
++msgstr "Доступ к переключателю NPU AN7552"
++
++
++msgid "PPPoE"
++msgstr "PPPoE"
++
++msgid "Hardware routing offload cannot send a packet larger than the PPPoE MTU and leaves it to the CPU, which forwards only about 200-300 Mbit/s. The router therefore lowers the TCP segment size (MSS) of every connection through PPPoE to this value. 1452 fits the usual PPPoE MTU of 1492; use 1460 for an MTU of 1500."
++msgstr "Аппаратное ускорение маршрутизации не может отправить пакет больше MTU PPPoE и отдаёт его процессору, а тот пропускает всего около 200–300 Мбит/с. Поэтому роутер уменьшает размер TCP-сегмента (MSS) у всех соединений через PPPoE до этого значения. 1452 подходит для обычного MTU PPPoE 1492; при MTU 1500 укажите 1460."
++
++msgid "Empty: only the MSS clamping of the firewall zone, which takes the size from the routes and misses connections that pbr or mwan3 send through PPPoE."
++msgstr "Пусто: только ограничение MSS в зоне межсетевого экрана. Оно берёт размер из маршрутов и пропускает соединения, которые pbr или mwan3 направляют через PPPoE."
++
++msgid "TCP MSS"
++msgstr "TCP MSS"
++
++msgid "From 536 to 1460. IPv6 connections get 20 bytes less."
++msgstr "От 536 до 1460. Для соединений IPv6 на 20 байт меньше."
++
++msgid "off"
++msgstr "выкл."
++
++msgid "Wi-Fi 7 MLO"
++msgstr "Wi-Fi 7 MLO"
++
++msgid "A separate network for Wi-Fi 7 devices on 2.4 and 5 GHz at once (Multi-Link Operation). Such a device stays connected over both bands and keeps working on 2.4 GHz if 5 GHz drops. While the MLO network is on, all networks of the router use 40 MHz on 2.4 GHz and 160 MHz on 5 GHz (channels 36-64)."
++msgstr "Отдельная сеть для устройств с Wi-Fi 7 сразу на 2,4 и 5 ГГц (Multi-Link Operation). Такое устройство подключено через оба диапазона и продолжает работать на 2,4 ГГц, если 5 ГГц пропадёт. Пока сеть MLO включена, все сети роутера работают на 2,4 ГГц на 40 МГц, а на 5 ГГц на 160 МГц (каналы 36–64)."
++
++msgid "The network uses WPA3 only. Change it here only: the router rebuilds it from these settings and removes it when MLO is off."
++msgstr "Сеть работает только с WPA3. Меняйте её только здесь: роутер собирает её из этих настроек и удаляет, когда MLO выключено."
++
++msgid "Enable MLO network"
++msgstr "Включить сеть MLO"
++
++msgid "Network name (SSID)"
++msgstr "Имя сети (SSID)"
++
++msgid "Expecting: non-empty value"
++msgstr "Нужно указать значение"
++
++msgid "Password"
++msgstr "Пароль"
++
++msgid "At least 8 characters"
++msgstr "Не меньше 8 символов"
+diff --git a/package/network/config/luci-app-an7552-npu/po/templates/an7552-npu.pot b/package/network/config/luci-app-an7552-npu/po/templates/an7552-npu.pot
+new file mode 100644
+index 0000000000000000000000000000000000000000..d4efc8b6683394e53568042305a84702d1fa194f
+--- /dev/null
++++ b/package/network/config/luci-app-an7552-npu/po/templates/an7552-npu.pot
+@@ -0,0 +1,78 @@
++msgid ""
++msgstr "Content-Type: text/plain; charset=UTF-8"
++
++msgid "Advanced settings"
++msgstr ""
++
++msgid "Wi-Fi NPU acceleration"
++msgstr ""
++
++msgid "With the NPU on, traffic between Wi-Fi and the wired ports is forwarded in hardware at up to about 1.9 Gbit/s. Traffic that the router itself processes (VPN such as AmneziaWG or Xray, zapret, file sharing and other services on the router) then reaches the CPU at about 450 Mbit/s."
++msgstr ""
++
++msgid "With the NPU off, all Wi-Fi traffic goes through the CPU: about 1.1 Gbit/s between Wi-Fi and the wired ports, but up to about 900 Mbit/s for traffic of the router itself."
++msgstr ""
++
++msgid "Turn the NPU off for the fastest VPN on this router: AmneziaWG gives about 250 Mbit/s without it and about 210 Mbit/s with it. Keep it on otherwise. Applying a change restarts Wi-Fi for a few seconds."
++msgstr ""
++
++msgid "Use the NPU"
++msgstr ""
++
++msgid "On: fastest forwarding between Wi-Fi and the wired ports. Off: fastest VPN and router services over Wi-Fi."
++msgstr ""
++
++msgid "Wi-Fi latency"
++msgstr ""
++
++msgid "Gaming mode"
++msgstr ""
++
++msgid "Lower ping while someone downloads. On: other devices keep a ping of about 8 ms during a download. Off: 16-20 ms, but peak download speed is about 10% higher."
++msgstr ""
++
++msgid "Grant access to the AN7552 NPU switch"
++msgstr ""
++
++
++msgid "PPPoE"
++msgstr ""
++
++msgid "Hardware routing offload cannot send a packet larger than the PPPoE MTU and leaves it to the CPU, which forwards only about 200-300 Mbit/s. The router therefore lowers the TCP segment size (MSS) of every connection through PPPoE to this value. 1452 fits the usual PPPoE MTU of 1492; use 1460 for an MTU of 1500."
++msgstr ""
++
++msgid "Empty: only the MSS clamping of the firewall zone, which takes the size from the routes and misses connections that pbr or mwan3 send through PPPoE."
++msgstr ""
++
++msgid "TCP MSS"
++msgstr ""
++
++msgid "From 536 to 1460. IPv6 connections get 20 bytes less."
++msgstr ""
++
++msgid "off"
++msgstr ""
++
++msgid "Wi-Fi 7 MLO"
++msgstr ""
++
++msgid "A separate network for Wi-Fi 7 devices on 2.4 and 5 GHz at once (Multi-Link Operation). Such a device stays connected over both bands and keeps working on 2.4 GHz if 5 GHz drops. While the MLO network is on, all networks of the router use 40 MHz on 2.4 GHz and 160 MHz on 5 GHz (channels 36-64)."
++msgstr ""
++
++msgid "The network uses WPA3 only. Change it here only: the router rebuilds it from these settings and removes it when MLO is off."
++msgstr ""
++
++msgid "Enable MLO network"
++msgstr ""
++
++msgid "Network name (SSID)"
++msgstr ""
++
++msgid "Expecting: non-empty value"
++msgstr ""
++
++msgid "Password"
++msgstr ""
++
++msgid "At least 8 characters"
++msgstr ""
+diff --git a/package/network/config/luci-app-an7552-npu/po/uk/an7552-npu.po b/package/network/config/luci-app-an7552-npu/po/uk/an7552-npu.po
+new file mode 100644
+index 0000000000000000000000000000000000000000..d22d0221193a748e975150af2e49f12d4ac338cb
+--- /dev/null
++++ b/package/network/config/luci-app-an7552-npu/po/uk/an7552-npu.po
+@@ -0,0 +1,80 @@
++msgid ""
++msgstr ""
++"Content-Type: text/plain; charset=UTF-8\n"
++"Language: uk\n"
++
++msgid "Advanced settings"
++msgstr "Додаткові налаштування"
++
++msgid "Wi-Fi NPU acceleration"
++msgstr "Прискорення Wi-Fi через NPU"
++
++msgid "With the NPU on, traffic between Wi-Fi and the wired ports is forwarded in hardware at up to about 1.9 Gbit/s. Traffic that the router itself processes (VPN such as AmneziaWG or Xray, zapret, file sharing and other services on the router) then reaches the CPU at about 450 Mbit/s."
++msgstr "Коли NPU увімкнено, трафік між Wi-Fi і дротовими портами пересилається апаратно, зі швидкістю приблизно до 1,9 Гбіт/с. Трафік, який обробляє сам роутер (VPN — AmneziaWG або Xray, zapret, спільний доступ до файлів та інші служби на роутері), доходить до процесора приблизно на 450 Мбіт/с."
++
++msgid "With the NPU off, all Wi-Fi traffic goes through the CPU: about 1.1 Gbit/s between Wi-Fi and the wired ports, but up to about 900 Mbit/s for traffic of the router itself."
++msgstr "Коли NPU вимкнено, весь трафік Wi-Fi іде через процесор: приблизно 1,1 Гбіт/с між Wi-Fi і дротовими портами, зате до ~900 Мбіт/с для трафіку самого роутера."
++
++msgid "Turn the NPU off for the fastest VPN on this router: AmneziaWG gives about 250 Mbit/s without it and about 210 Mbit/s with it. Keep it on otherwise. Applying a change restarts Wi-Fi for a few seconds."
++msgstr "Вимкніть NPU заради найшвидшого VPN на цьому роутері: AmneziaWG без нього дає близько 250 Мбіт/с, з ним — близько 210 Мбіт/с. В інших випадках залиште його увімкненим. Під час застосування зміни Wi-Fi перезапуститься на кілька секунд."
++
++msgid "Use the NPU"
++msgstr "Використовувати NPU"
++
++msgid "On: fastest forwarding between Wi-Fi and the wired ports. Off: fastest VPN and router services over Wi-Fi."
++msgstr "Увімкнено: найшвидша пересилка між Wi-Fi і дротовими портами. Вимкнено: найшвидші VPN і служби роутера через Wi-Fi."
++
++msgid "Wi-Fi latency"
++msgstr "Затримка Wi-Fi"
++
++msgid "Gaming mode"
++msgstr "Ігровий режим"
++
++msgid "Lower ping while someone downloads. On: other devices keep a ping of about 8 ms during a download. Off: 16-20 ms, but peak download speed is about 10% higher."
++msgstr "Менший пінг, поки хтось завантажує. Увімкнено: під час завантаження пінг інших пристроїв близько 8 мс. Вимкнено: 16–20 мс, зате максимальна швидкість завантаження приблизно на 10% вища."
++
++msgid "Grant access to the AN7552 NPU switch"
++msgstr "Доступ до перемикача NPU AN7552"
++
++
++msgid "PPPoE"
++msgstr "PPPoE"
++
++msgid "Hardware routing offload cannot send a packet larger than the PPPoE MTU and leaves it to the CPU, which forwards only about 200-300 Mbit/s. The router therefore lowers the TCP segment size (MSS) of every connection through PPPoE to this value. 1452 fits the usual PPPoE MTU of 1492; use 1460 for an MTU of 1500."
++msgstr "Апаратне прискорення маршрутизації не може надіслати пакет, більший за MTU PPPoE, і віддає його процесору, а той пропускає лише близько 200–300 Мбіт/с. Тому роутер зменшує розмір TCP-сегмента (MSS) усіх з'єднань через PPPoE до цього значення. 1452 підходить для звичайного MTU PPPoE 1492; для MTU 1500 вкажіть 1460."
++
++msgid "Empty: only the MSS clamping of the firewall zone, which takes the size from the routes and misses connections that pbr or mwan3 send through PPPoE."
++msgstr "Порожньо: лише обмеження MSS у зоні брандмауера. Воно бере розмір із маршрутів і пропускає з'єднання, які pbr або mwan3 спрямовують через PPPoE."
++
++msgid "TCP MSS"
++msgstr "TCP MSS"
++
++msgid "From 536 to 1460. IPv6 connections get 20 bytes less."
++msgstr "Від 536 до 1460. Для з'єднань IPv6 на 20 байтів менше."
++
++msgid "off"
++msgstr "вимк."
++
++msgid "Wi-Fi 7 MLO"
++msgstr "Wi-Fi 7 MLO"
++
++msgid "A separate network for Wi-Fi 7 devices on 2.4 and 5 GHz at once (Multi-Link Operation). Such a device stays connected over both bands and keeps working on 2.4 GHz if 5 GHz drops. While the MLO network is on, all networks of the router use 40 MHz on 2.4 GHz and 160 MHz on 5 GHz (channels 36-64)."
++msgstr "Окрема мережа для пристроїв з Wi-Fi 7 одразу на 2,4 і 5 ГГц (Multi-Link Operation). Такий пристрій під'єднаний через обидва діапазони і продовжує працювати на 2,4 ГГц, якщо 5 ГГц зникне. Поки мережа MLO увімкнена, усі мережі роутера працюють на 2,4 ГГц на 40 МГц, а на 5 ГГц на 160 МГц (канали 36–64)."
++
++msgid "The network uses WPA3 only. Change it here only: the router rebuilds it from these settings and removes it when MLO is off."
++msgstr "Мережа працює лише з WPA3. Змінюйте її тільки тут: роутер збирає її з цих налаштувань і видаляє, коли MLO вимкнено."
++
++msgid "Enable MLO network"
++msgstr "Увімкнути мережу MLO"
++
++msgid "Network name (SSID)"
++msgstr "Назва мережі (SSID)"
++
++msgid "Expecting: non-empty value"
++msgstr "Потрібно вказати значення"
++
++msgid "Password"
++msgstr "Пароль"
++
++msgid "At least 8 characters"
++msgstr "Щонайменше 8 символів"
+diff --git a/package/network/config/luci-app-an7552-npu/po/zh_Hans/an7552-npu.po b/package/network/config/luci-app-an7552-npu/po/zh_Hans/an7552-npu.po
+new file mode 100644
+index 0000000000000000000000000000000000000000..2ef411826d9fa7d4be05d8a7bf92256834876842
+--- /dev/null
++++ b/package/network/config/luci-app-an7552-npu/po/zh_Hans/an7552-npu.po
+@@ -0,0 +1,80 @@
++msgid ""
++msgstr ""
++"Content-Type: text/plain; charset=UTF-8\n"
++"Language: zh_Hans\n"
++
++msgid "Advanced settings"
++msgstr "高级设置"
++
++msgid "Wi-Fi NPU acceleration"
++msgstr "Wi-Fi NPU 加速"
++
++msgid "With the NPU on, traffic between Wi-Fi and the wired ports is forwarded in hardware at up to about 1.9 Gbit/s. Traffic that the router itself processes (VPN such as AmneziaWG or Xray, zapret, file sharing and other services on the router) then reaches the CPU at about 450 Mbit/s."
++msgstr "开启 NPU 时，Wi-Fi 与有线端口之间的流量由硬件转发，速度最高约 1.9 Gbit/s。由路由器自身处理的流量（AmneziaWG 或 Xray 等 VPN、zapret、文件共享以及路由器上的其他服务）到达 CPU 的速度约为 450 Mbit/s。"
++
++msgid "With the NPU off, all Wi-Fi traffic goes through the CPU: about 1.1 Gbit/s between Wi-Fi and the wired ports, but up to about 900 Mbit/s for traffic of the router itself."
++msgstr "关闭 NPU 时，所有 Wi-Fi 流量都经过 CPU：Wi-Fi 与有线端口之间约 1.1 Gbit/s，但路由器自身的流量最高可达约 900 Mbit/s。"
++
++msgid "Turn the NPU off for the fastest VPN on this router: AmneziaWG gives about 250 Mbit/s without it and about 210 Mbit/s with it. Keep it on otherwise. Applying a change restarts Wi-Fi for a few seconds."
++msgstr "若要让本路由器上的 VPN 最快，请关闭 NPU：AmneziaWG 关闭 NPU 时约 250 Mbit/s，开启时约 210 Mbit/s。其他情况请保持开启。应用更改时 Wi-Fi 会重启几秒钟。"
++
++msgid "Use the NPU"
++msgstr "使用 NPU"
++
++msgid "On: fastest forwarding between Wi-Fi and the wired ports. Off: fastest VPN and router services over Wi-Fi."
++msgstr "开启：Wi-Fi 与有线端口之间转发最快。关闭：通过 Wi-Fi 的 VPN 和路由器服务最快。"
++
++msgid "Wi-Fi latency"
++msgstr "Wi-Fi 延迟"
++
++msgid "Gaming mode"
++msgstr "游戏模式"
++
++msgid "Lower ping while someone downloads. On: other devices keep a ping of about 8 ms during a download. Off: 16-20 ms, but peak download speed is about 10% higher."
++msgstr "有人下载时降低延迟。开启：下载期间其他设备的延迟约 8 ms。关闭：16–20 ms，但峰值下载速度约高 10%。"
++
++msgid "Grant access to the AN7552 NPU switch"
++msgstr "允许访问 AN7552 NPU 开关"
++
++
++msgid "PPPoE"
++msgstr "PPPoE"
++
++msgid "Hardware routing offload cannot send a packet larger than the PPPoE MTU and leaves it to the CPU, which forwards only about 200-300 Mbit/s. The router therefore lowers the TCP segment size (MSS) of every connection through PPPoE to this value. 1452 fits the usual PPPoE MTU of 1492; use 1460 for an MTU of 1500."
++msgstr "硬件路由加速无法发送大于 PPPoE MTU 的数据包，会交给 CPU 处理，而 CPU 只能转发约 200-300 Mbit/s。因此路由器会把所有经 PPPoE 的连接的 TCP 分段大小（MSS）降到此值。1452 适用于常见的 PPPoE MTU 1492；MTU 为 1500 时请使用 1460。"
++
++msgid "Empty: only the MSS clamping of the firewall zone, which takes the size from the routes and misses connections that pbr or mwan3 send through PPPoE."
++msgstr "留空：只使用防火墙区域的 MSS 钳制。它根据路由确定大小，无法覆盖由 pbr 或 mwan3 经 PPPoE 发送的连接。"
++
++msgid "TCP MSS"
++msgstr "TCP MSS"
++
++msgid "From 536 to 1460. IPv6 connections get 20 bytes less."
++msgstr "范围 536 到 1460。IPv6 连接少 20 字节。"
++
++msgid "off"
++msgstr "关闭"
++
++msgid "Wi-Fi 7 MLO"
++msgstr "Wi-Fi 7 MLO"
++
++msgid "A separate network for Wi-Fi 7 devices on 2.4 and 5 GHz at once (Multi-Link Operation). Such a device stays connected over both bands and keeps working on 2.4 GHz if 5 GHz drops. While the MLO network is on, all networks of the router use 40 MHz on 2.4 GHz and 160 MHz on 5 GHz (channels 36-64)."
++msgstr "为 Wi-Fi 7 设备同时在 2.4 GHz 和 5 GHz 上提供的独立网络（多链路操作）。此类设备通过两个频段保持连接，5 GHz 断开时仍可在 2.4 GHz 上工作。MLO 网络开启期间，路由器的所有网络在 2.4 GHz 上使用 40 MHz，在 5 GHz 上使用 160 MHz（信道 36–64）。"
++
++msgid "The network uses WPA3 only. Change it here only: the router rebuilds it from these settings and removes it when MLO is off."
++msgstr "该网络仅使用 WPA3。请只在此处修改：路由器根据这些设置生成该网络，并在关闭 MLO 时将其删除。"
++
++msgid "Enable MLO network"
++msgstr "启用 MLO 网络"
++
++msgid "Network name (SSID)"
++msgstr "网络名称（SSID）"
++
++msgid "Expecting: non-empty value"
++msgstr "需要填写此项"
++
++msgid "Password"
++msgstr "密码"
++
++msgid "At least 8 characters"
++msgstr "至少 8 个字符"
+diff --git a/package/network/config/luci-app-an7552-npu/root/etc/init.d/an7552-npu b/package/network/config/luci-app-an7552-npu/root/etc/init.d/an7552-npu
+new file mode 100755
+index 0000000000000000000000000000000000000000..68ba1e1be938b49a8d84a66f1f0c7dd22099e6e5
+--- /dev/null
++++ b/package/network/config/luci-app-an7552-npu/root/etc/init.d/an7552-npu
+@@ -0,0 +1,235 @@
++#!/bin/sh /etc/rc.common
++# Load mt7996e with or without the AN7552 NPU offload as configured, set
++# the 5 GHz BE TXOP for the gaming mode, the TCP MSS on PPPoE links and the
++# Wi-Fi 7 MLO network.
++# At boot this runs before netifd brings Wi-Fi up and before firewall4.
++
++START=19
++USE_PROCD=1
++
++PARAM=/sys/module/mt7996e/parameters/npu_enable
++MSS_NFT=/etc/nftables.d/90-pppoe-mss.nft
++MLO_IFACE=an7552_mlo
++
++# Gaming mode: 2 ms BE TXOP on 5 GHz radios. Off: back to the 16 ms the
++# image sets, unless the TXOP was changed by hand.
++txop_apply() {
++	local gaming want radio opt cur changed=
++
++	config_load an7552-npu
++	config_get_bool gaming wifi gaming 0
++
++	for radio in $(uci -q show wireless | sed -n "s/^wireless\.\([^.=]*\)=wifi-device$/\1/p"); do
++		[ "$(uci -q get wireless.$radio.band)" = 5g ] || continue
++		cur=
++		for opt in $(uci -q get wireless.$radio.hostapd_options); do
++			case "$opt" in tx_queue_data2_burst=*) cur=${opt#*=};; esac
++		done
++		if [ "$gaming" = 1 ]; then
++			want=2.0
++		elif [ "$cur" = 2.0 ]; then
++			want=16.0
++		else
++			continue
++		fi
++		[ "$cur" = "$want" ] && continue
++		[ -n "$cur" ] && uci del_list wireless.$radio.hostapd_options=tx_queue_data2_burst=$cur
++		uci add_list wireless.$radio.hostapd_options=tx_queue_data2_burst=$want
++		changed=1
++	done
++	[ -n "$changed" ] || return 1
++	uci commit wireless
++	logger -t an7552-npu "5 GHz BE TXOP set for gaming mode $gaming"
++	return 0
++}
++
++npu_apply() {
++	local enabled want running
++
++	config_load an7552-npu
++	config_get_bool enabled settings enabled 1
++	[ "$enabled" = 1 ] && want=Y || want=N
++
++	# Nothing to do without the driver, or when it already matches.
++	[ -r "$PARAM" ] || return 1
++	[ "$(cat "$PARAM")" = "$want" ] && return 1
++
++	ubus -t 2 list network.wireless >/dev/null 2>&1 && running=1
++	[ -n "$running" ] && wifi down
++	sleep 1
++	rmmod mt7996e && insmod mt7996e npu_enable=$want
++	logger -t an7552-npu "mt7996e reloaded with npu_enable=$want"
++	[ -n "$running" ] && wifi up
++	return 0
++}
++
++# PPPoE MSS: the PPE cannot send a packet larger than the PPPoE MTU and
++# leaves it to the CPU. fw4 clamps the MSS from the routes, which misses
++# connections routed by policy (pbr, mwan3), so set a fixed value on every
++# pppoe-* interface, IPv6 20 bytes lower. Returns 0 when the file changed.
++mss_apply() {
++	local mss mss6 rules=
++
++	config_load an7552-npu
++	config_get mss pppoe mss
++	case "$mss" in
++	''|*[!0-9]*) ;;
++	*)
++		if [ "$mss" -ge 536 ] && [ "$mss" -le 1460 ]; then
++			mss6=$((mss - 20))
++			rules="# Generated by /etc/init.d/an7552-npu from an7552-npu.pppoe.mss
++chain pppoe_mss {
++	type filter hook forward priority mangle + 1; policy accept;
++	meta nfproto ipv4 iifname \"pppoe-*\" tcp flags syn / syn,fin,rst tcp option maxseg size > $mss tcp option maxseg size set $mss
++	meta nfproto ipv4 oifname \"pppoe-*\" tcp flags syn / syn,fin,rst tcp option maxseg size > $mss tcp option maxseg size set $mss
++	meta nfproto ipv6 iifname \"pppoe-*\" tcp flags syn / syn,fin,rst tcp option maxseg size > $mss6 tcp option maxseg size set $mss6
++	meta nfproto ipv6 oifname \"pppoe-*\" tcp flags syn / syn,fin,rst tcp option maxseg size > $mss6 tcp option maxseg size set $mss6
++}"
++		fi
++		;;
++	esac
++
++	if [ -n "$rules" ]; then
++		[ "$(cat "$MSS_NFT" 2>/dev/null)" = "$rules" ] && return 1
++		mkdir -p "${MSS_NFT%/*}"
++		printf '%s\n' "$rules" > "$MSS_NFT"
++	else
++		[ -e "$MSS_NFT" ] || return 1
++		rm -f "$MSS_NFT"
++	fi
++	logger -t an7552-npu "PPPoE MSS set to ${mss:-off}"
++	return 0
++}
++
++# Radio settings while MLO is on: 40 MHz on 2.4 GHz even next to other
++# networks (noscan), 160 MHz on 5 GHz where the channel allows it. The
++# previous value of each option is kept in an7552-npu.mlo as
++# saved_<band>_<option> ("-" = unset) and comes back when MLO is off.
++mlo_radio_set() { # <radio> <band> <option> <value>
++	local saved
++
++	config_get saved mlo saved_$2_$3
++	if [ -z "$saved" ]; then
++		saved=$(uci -q get wireless.$1.$3)
++		uci set an7552-npu.mlo.saved_$2_$3="${saved:--}"
++	fi
++	uci set wireless.$1.$3="$4"
++}
++
++mlo_radio_restore() { # <radio> <band> <option>
++	local saved
++
++	config_get saved mlo saved_$2_$3
++	[ -n "$saved" ] || return 0
++	if [ "$saved" = - ]; then
++		uci -q delete wireless.$1.$3
++	else
++		uci set wireless.$1.$3="$saved"
++	fi
++	uci -q delete an7552-npu.mlo.saved_$2_$3
++}
++
++# Wi-Fi 7 MLO: one WPA3 wifi-iface over every enabled 2.4 and 5 GHz radio.
++# The section is owned by this script: it is rebuilt from an7552-npu.mlo
++# and removed when MLO is off. Returns 0 when the wireless config changed.
++mlo_apply() {
++	local enabled ssid key network radio radios= radio2= radio5= n=0 on= cur new
++
++	config_load an7552-npu
++	config_get_bool enabled mlo enabled 0
++	config_get ssid mlo ssid
++	config_get key mlo key
++	config_get network mlo network lan
++
++	for radio in $(uci -q show wireless | sed -n "s/^wireless\.\([^.=]*\)=wifi-device$/\1/p"); do
++		case "$(uci -q get wireless.$radio.band)" in
++		2g) radio2=$radio;;
++		5g) radio5=$radio;;
++		*) continue;;
++		esac
++		[ "$(uci -q get wireless.$radio.disabled)" = 1 ] && continue
++		radios="$radios $radio"
++		n=$((n + 1))
++	done
++
++	cur=$(uci -q show wireless.$MLO_IFACE; for radio in $radio2 $radio5; do uci -q show wireless.$radio; done)
++	uci -q delete wireless.$MLO_IFACE
++	if [ "$enabled" = 1 ] && [ -n "$ssid" ] && [ ${#key} -ge 8 ] && [ $n -ge 2 ]; then
++		on=1
++		uci set wireless.$MLO_IFACE=wifi-iface
++		for radio in $radios; do
++			uci add_list wireless.$MLO_IFACE.device=$radio
++		done
++		uci set wireless.$MLO_IFACE.mlo=1
++		uci set wireless.$MLO_IFACE.mode=ap
++		uci set wireless.$MLO_IFACE.network="$network"
++		uci set wireless.$MLO_IFACE.ssid="$ssid"
++		uci set wireless.$MLO_IFACE.encryption=sae
++		uci set wireless.$MLO_IFACE.key="$key"
++	elif [ "$enabled" = 1 ]; then
++		logger -t an7552-npu "MLO needs a name, a password of 8+ characters and two radios"
++	fi
++
++	if [ -n "$on" ]; then
++		if [ -n "$radio2" ]; then
++			mlo_radio_set $radio2 2g htmode EHT40
++			mlo_radio_set $radio2 2g noscan 1
++		fi
++		# 160 MHz only fits channels 36-64 (or auto) in most regions
++		case "$(uci -q get wireless.$radio5.channel)" in
++		''|auto|36|40|44|48|52|56|60|64)
++			[ -n "$radio5" ] && mlo_radio_set $radio5 5g htmode EHT160;;
++		*)
++			logger -t an7552-npu "5 GHz channel $(uci -q get wireless.$radio5.channel) has no 160 MHz, width left as is";;
++		esac
++	else
++		[ -n "$radio2" ] && mlo_radio_restore $radio2 2g htmode
++		[ -n "$radio2" ] && mlo_radio_restore $radio2 2g noscan
++		[ -n "$radio5" ] && mlo_radio_restore $radio5 5g htmode
++	fi
++	uci commit an7552-npu
++
++	new=$(uci -q show wireless.$MLO_IFACE; for radio in $radio2 $radio5; do uci -q show wireless.$radio; done)
++	if [ "$cur" = "$new" ]; then
++		uci revert wireless
++		return 1
++	fi
++	uci commit wireless
++	if [ -n "$on" ]; then
++		logger -t an7552-npu "MLO network $ssid set on$radios"
++	else
++		logger -t an7552-npu "MLO network removed"
++	fi
++	return 0
++}
++
++start_service() {
++	mss_apply
++	txop_apply
++	mlo_apply
++	npu_apply
++}
++
++reload_service() {
++	local wifi_changed= mlo_changed=
++
++	mss_apply && /etc/init.d/firewall reload
++	txop_apply && wifi_changed=1
++	mlo_apply && mlo_changed=1
++	# a driver reload restarts Wi-Fi with the new settings anyway
++	npu_apply && return 0
++	ubus -t 2 list network.wireless >/dev/null 2>&1 || return 0
++	# hostapd cannot replace a changed MLD BSS in place: the 2.4 GHz link
++	# fails with "Link ID 0 already in use" and takes that radio down
++	if [ -n "$mlo_changed" ]; then
++		wifi down
++		wifi up
++	elif [ -n "$wifi_changed" ]; then
++		wifi reload
++	fi
++	return 0
++}
++
++service_triggers() {
++	procd_add_reload_trigger an7552-npu
++}
+diff --git a/package/network/config/luci-app-an7552-npu/root/etc/uci-defaults/80_an7552-npu b/package/network/config/luci-app-an7552-npu/root/etc/uci-defaults/80_an7552-npu
+new file mode 100755
+index 0000000000000000000000000000000000000000..e4d55820ee8b9fb803f70f30cdc9c1ce89683f59
+--- /dev/null
++++ b/package/network/config/luci-app-an7552-npu/root/etc/uci-defaults/80_an7552-npu
+@@ -0,0 +1,24 @@
++#!/bin/sh
++
++[ -s /etc/config/an7552-npu ] || cat > /etc/config/an7552-npu <<'X'
++config npu 'settings'
++	option enabled '1'
++X
++
++uci -q get an7552-npu.wifi >/dev/null || {
++	uci set an7552-npu.wifi=wifi
++	uci set an7552-npu.wifi.gaming=0
++	uci commit an7552-npu
++}
++
++uci -q get an7552-npu.pppoe >/dev/null || {
++	uci set an7552-npu.pppoe=pppoe
++	uci set an7552-npu.pppoe.mss=1452
++	uci commit an7552-npu
++}
++uci -q get an7552-npu.mlo >/dev/null || {
++	uci set an7552-npu.mlo=mlo
++	uci set an7552-npu.mlo.enabled=0
++	uci commit an7552-npu
++}
++exit 0
+diff --git a/package/network/config/luci-app-an7552-npu/root/usr/share/luci/menu.d/luci-app-an7552-npu.json b/package/network/config/luci-app-an7552-npu/root/usr/share/luci/menu.d/luci-app-an7552-npu.json
+new file mode 100644
+index 0000000000000000000000000000000000000000..1d2909f4674696efba57ef88d00390de7679f940
+--- /dev/null
++++ b/package/network/config/luci-app-an7552-npu/root/usr/share/luci/menu.d/luci-app-an7552-npu.json
+@@ -0,0 +1,14 @@
++{
++	"admin/network/an7552-npu": {
++		"title": "Advanced settings",
++		"order": 70,
++		"action": {
++			"type": "view",
++			"path": "an7552-npu"
++		},
++		"depends": {
++			"acl": [ "luci-app-an7552-npu" ],
++			"uci": { "an7552-npu": true }
++		}
++	}
++}
+diff --git a/package/network/config/luci-app-an7552-npu/root/usr/share/rpcd/acl.d/luci-app-an7552-npu.json b/package/network/config/luci-app-an7552-npu/root/usr/share/rpcd/acl.d/luci-app-an7552-npu.json
+new file mode 100644
+index 0000000000000000000000000000000000000000..031437b5e52a590cfb2b846923ccf988ffe9a514
+--- /dev/null
++++ b/package/network/config/luci-app-an7552-npu/root/usr/share/rpcd/acl.d/luci-app-an7552-npu.json
+@@ -0,0 +1,11 @@
++{
++	"luci-app-an7552-npu": {
++		"description": "Grant access to the AN7552 NPU switch",
++		"read": {
++			"uci": [ "an7552-npu" ]
++		},
++		"write": {
++			"uci": [ "an7552-npu" ]
++		}
++	}
++}
+diff --git a/package/network/config/luci-app-be5000-temp/Makefile b/package/network/config/luci-app-be5000-temp/Makefile
+new file mode 100644
+index 0000000000000000000000000000000000000000..d27ef1816984a3284b3d9d61258235af66057a34
+--- /dev/null
++++ b/package/network/config/luci-app-be5000-temp/Makefile
+@@ -0,0 +1,17 @@
++# SPDX-License-Identifier: GPL-2.0-only
++
++include $(TOPDIR)/rules.mk
++
++PKG_NAME:=luci-app-be5000-temp
++PKG_VERSION:=1
++PKG_RELEASE:=3
++PKG_LICENSE:=GPL-2.0-only
++
++LUCI_TITLE:=LuCI temperature status for the Xiaomi BE5000
++LUCI_DESCRIPTION:=Shows the CPU, SoC and Wi-Fi temperatures on the status page and a 24-hour history
++LUCI_DEPENDS:=+luci-base
++LUCI_PKGARCH:=all
++
++include $(TOPDIR)/feeds/luci/luci.mk
++
++# call BuildPackage - OpenWrt buildroot signature
+diff --git a/package/network/config/luci-app-be5000-temp/htdocs/luci-static/resources/view/be5000-temp/history.js b/package/network/config/luci-app-be5000-temp/htdocs/luci-static/resources/view/be5000-temp/history.js
+new file mode 100644
+index 0000000000000000000000000000000000000000..9bccbf800efda89e52f6c8e90a4513ceeec32a4e
+--- /dev/null
++++ b/package/network/config/luci-app-be5000-temp/htdocs/luci-static/resources/view/be5000-temp/history.js
+@@ -0,0 +1,201 @@
++'use strict';
++'require view';
++'require poll';
++'require fs';
++
++const LOG = '/tmp/be5000-temp.log';
++const DAY = 86400;
++
++const sensors = [
++	{ name: _('CPU'), color: '#f08c00' },
++	{ name: _('SoC'), color: '#e64980' },
++	{ name: _('Wi-Fi'), color: '#4c6ef5' }
++];
++
++/* one line per minute: "time cpu soc wifi", millidegrees or "-" */
++function parse(text) {
++	const rows = [];
++
++	(text || '').split('\n').forEach(function(line) {
++		const f = line.trim().split(/\s+/);
++		const t = parseInt(f[0]);
++
++		if (f.length < 4 || isNaN(t))
++			return;
++
++		rows.push({ t: t, v: f.slice(1, 4).map(function(x) {
++			const m = parseInt(x);
++			return isNaN(m) ? null : m / 1000;
++		}) });
++	});
++
++	if (!rows.length)
++		return rows;
++
++	const from = rows[rows.length - 1].t - DAY;
++	return rows.filter(function(r) { return r.t >= from; });
++}
++
++function svg(tag, attrs, children) {
++	const el = document.createElementNS('http://www.w3.org/2000/svg', tag);
++
++	for (const k in attrs)
++		el.setAttribute(k, attrs[k]);
++
++	(children || []).forEach(function(c) {
++		el.appendChild(typeof c == 'string' ? document.createTextNode(c) : c);
++	});
++
++	return el;
++}
++
++function pad2(n) {
++	return (n < 10 ? '0' : '') + n;
++}
++
++function chart(rows) {
++	/* a narrower canvas on phones keeps the labels readable */
++	const W = window.innerWidth < 600 ? 480 : 800, H = W < 800 ? 240 : 260;
++	const L = 40, R = 10, T = 10, B = 26;
++	const t1 = rows[rows.length - 1].t, t0 = t1 - DAY;
++	let lo = Infinity, hi = -Infinity;
++
++	rows.forEach(function(r) {
++		r.v.forEach(function(v) {
++			if (v == null)
++				return;
++			lo = Math.min(lo, v);
++			hi = Math.max(hi, v);
++		});
++	});
++
++	const step = hi - lo > 40 ? 10 : 5;
++	lo = Math.floor(lo / step) * step;
++	hi = Math.ceil(hi / step) * step;
++	if (hi - lo < 2 * step)
++		hi = lo + 2 * step;
++
++	const x = function(t) { return L + (t - t0) / DAY * (W - L - R); };
++	const y = function(v) { return T + (hi - v) / (hi - lo) * (H - T - B); };
++	const parts = [];
++
++	for (let v = lo; v <= hi; v += step) {
++		parts.push(svg('line', { x1: L, x2: W - R, y1: y(v), y2: y(v),
++			stroke: 'currentColor', 'stroke-opacity': 0.15 }));
++		parts.push(svg('text', { x: L - 6, y: y(v) + 4, 'text-anchor': 'end',
++			'font-size': 12, fill: 'currentColor', 'fill-opacity': 0.7 }, [ v + '°' ]));
++	}
++
++	/* a label on every third full hour */
++	const first = new Date(t0 * 1000);
++	first.setMinutes(0, 0, 0);
++
++	for (let t = first.getTime() / 1000 + 3600; t <= t1; t += 3600) {
++		const d = new Date(t * 1000);
++
++		if (d.getHours() % 3)
++			continue;
++
++		parts.push(svg('line', { x1: x(t), x2: x(t), y1: T, y2: H - B,
++			stroke: 'currentColor', 'stroke-opacity': 0.08 }));
++		parts.push(svg('text', { x: x(t), y: H - 8, 'text-anchor': 'middle',
++			'font-size': 12, fill: 'currentColor', 'fill-opacity': 0.7 },
++			[ pad2(d.getHours()) + ':00' ]));
++	}
++
++	sensors.forEach(function(s, i) {
++		let d = '', prev = null;
++
++		rows.forEach(function(r) {
++			const v = r.v[i];
++
++			if (v == null) {
++				prev = null;
++				return;
++			}
++
++			/* no line across a gap, e.g. a reboot */
++			d += (prev == null || r.t - prev > 180 ? 'M' : 'L') +
++				x(r.t).toFixed(1) + ',' + y(v).toFixed(1);
++			prev = r.t;
++		});
++
++		if (d)
++			parts.push(svg('path', { d: d, fill: 'none', stroke: s.color,
++				'stroke-width': 2, 'stroke-linejoin': 'round' }));
++	});
++
++	return svg('svg', { viewBox: '0 0 %d %d'.format(W, H), width: '100%',
++		role: 'img', style: 'display:block;max-width:100%' }, parts);
++}
++
++function fmt(v) {
++	return v == null ? '—' : '%.1f °C'.format(v);
++}
++
++return view.extend({
++	load: function() {
++		return L.resolveDefault(fs.read(LOG), '');
++	},
++
++	update: function(box, text) {
++		const rows = parse(text);
++		const body = [];
++
++		if (!rows.length) {
++			body.push(E('p', {}, E('em', _('No readings yet: the first one appears within a minute.'))));
++		}
++		else {
++			const table = E('table', { 'class': 'table' }, [
++				E('tr', { 'class': 'tr table-titles' }, [
++					E('th', { 'class': 'th' }, _('Sensor')),
++					E('th', { 'class': 'th' }, _('Now')),
++					E('th', { 'class': 'th' }, _('Minimum')),
++					E('th', { 'class': 'th' }, _('Maximum'))
++				])
++			]);
++
++			sensors.forEach(function(s, i) {
++				const vals = rows.map(function(r) { return r.v[i]; })
++					.filter(function(v) { return v != null; });
++
++				if (!vals.length)
++					return;
++
++				/* data-title labels the cells when a theme turns rows into cards */
++				table.appendChild(E('tr', { 'class': 'tr' }, [
++					E('td', { 'class': 'td', 'data-title': _('Sensor'), 'style': 'white-space:nowrap' }, [
++						E('span', { 'style': 'color:%s'.format(s.color) }, '● '), s.name ]),
++					E('td', { 'class': 'td', 'data-title': _('Now') }, fmt(rows[rows.length - 1].v[i])),
++					E('td', { 'class': 'td', 'data-title': _('Minimum') }, fmt(Math.min.apply(null, vals))),
++					E('td', { 'class': 'td', 'data-title': _('Maximum') }, fmt(Math.max.apply(null, vals)))
++				]));
++			});
++
++			body.push(E('div', { 'style': 'padding:0.5rem 1rem' }, chart(rows)), table);
++		}
++
++		box.replaceChildren.apply(box, body);
++	},
++
++	render: function(text) {
++		const box = E('div', { 'class': 'cbi-section' });
++
++		this.update(box, text);
++
++		poll.add(L.bind(function() {
++			return L.resolveDefault(fs.read(LOG), '').then(L.bind(this.update, this, box));
++		}, this), 60);
++
++		return E('div', { 'class': 'cbi-map' }, [
++			E('h2', _('Temperature')),
++			E('div', { 'class': 'cbi-map-descr' },
++				_('The last 24 hours, one reading a minute. The history is kept in memory and starts over after a reboot.')),
++			box
++		]);
++	},
++
++	handleSaveApply: null,
++	handleSave: null,
++	handleReset: null
++});
+diff --git a/package/network/config/luci-app-be5000-temp/htdocs/luci-static/resources/view/status/include/15_temperature.js b/package/network/config/luci-app-be5000-temp/htdocs/luci-static/resources/view/status/include/15_temperature.js
+new file mode 100644
+index 0000000000000000000000000000000000000000..e8bb27660d371cc89311499ac3ab07823be02fbd
+--- /dev/null
++++ b/package/network/config/luci-app-be5000-temp/htdocs/luci-static/resources/view/status/include/15_temperature.js
+@@ -0,0 +1,57 @@
++'use strict';
++'require baseclass';
++'require fs';
++
++const thermal = [
++	[ _('CPU'), '/sys/class/thermal/thermal_zone0/temp' ],
++	[ _('SoC'), '/sys/class/thermal/thermal_zone1/temp' ]
++];
++
++/* both bands report the temperature of the same Wi-Fi chip; rpcd checks
++ * the ACL against both these links and their resolved /sys/devices path
++ */
++const hwmon = [ 0, 1, 2, 3 ].map(i => '/sys/class/hwmon/hwmon%d/'.format(i));
++
++function read(path) {
++	return L.resolveDefault(fs.read(path), null);
++}
++
++return baseclass.extend({
++	title: _('Temperature'),
++
++	load: function() {
++		return Promise.all([
++			Promise.all(thermal.map(s => read(s[1]))),
++			Promise.all(hwmon.map(d => Promise.all([ read(d + 'name'), read(d + 'temp1_input') ])))
++		]);
++	},
++
++	render: function(data) {
++		const rows = thermal.map((s, i) => [ s[0], data[0][i] ]);
++		const wifi = data[1].find(h => h[0] && h[0].indexOf('mt7996') == 0 && h[1]);
++
++		if (wifi)
++			rows.push([ _('Wi-Fi'), wifi[1] ]);
++
++		const table = E('table', { 'class': 'table' });
++
++		rows.forEach(function(r) {
++			const t = parseInt(r[1]);
++
++			if (isNaN(t))
++				return;
++
++			table.appendChild(E('tr', { 'class': 'tr' }, [
++				E('td', { 'class': 'td left', 'width': '33%' }, [ r[0] ]),
++				E('td', { 'class': 'td left' }, [ '%.1f °C'.format(t / 1000) ])
++			]));
++		});
++
++		table.appendChild(E('tr', { 'class': 'tr' }, [
++			E('td', { 'class': 'td left', 'width': '33%' }, [ ' ' ]),
++			E('td', { 'class': 'td left' }, E('a', { 'href': L.url('admin/status/realtime/temperature') }, _('24-hour history')))
++		]));
++
++		return table;
++	}
++});
+diff --git a/package/network/config/luci-app-be5000-temp/po/de/be5000-temp.po b/package/network/config/luci-app-be5000-temp/po/de/be5000-temp.po
+new file mode 100644
+index 0000000000000000000000000000000000000000..03cd098075adf30ccbb425570bffc229883af6ed
+--- /dev/null
++++ b/package/network/config/luci-app-be5000-temp/po/de/be5000-temp.po
+@@ -0,0 +1,37 @@
++msgid ""
++msgstr ""
++"Content-Type: text/plain; charset=UTF-8\n"
++"Language: de\n"
++
++msgid "CPU"
++msgstr "CPU"
++
++msgid "SoC"
++msgstr "SoC"
++
++msgid "Temperature"
++msgstr "Temperatur"
++
++msgid "Wi-Fi"
++msgstr "WLAN"
++
++msgid "24-hour history"
++msgstr "Verlauf über 24 Stunden"
++
++msgid "Maximum"
++msgstr "Maximum"
++
++msgid "Minimum"
++msgstr "Minimum"
++
++msgid "No readings yet: the first one appears within a minute."
++msgstr "Noch keine Messwerte: Der erste erscheint innerhalb einer Minute."
++
++msgid "Now"
++msgstr "Jetzt"
++
++msgid "Sensor"
++msgstr "Sensor"
++
++msgid "The last 24 hours, one reading a minute. The history is kept in memory and starts over after a reboot."
++msgstr "Die letzten 24 Stunden, ein Messwert pro Minute. Der Verlauf liegt im Arbeitsspeicher und beginnt nach einem Neustart von vorn."
+diff --git a/package/network/config/luci-app-be5000-temp/po/es/be5000-temp.po b/package/network/config/luci-app-be5000-temp/po/es/be5000-temp.po
+new file mode 100644
+index 0000000000000000000000000000000000000000..ec171d2212110398e16dd05ea6b9660dd531b1f8
+--- /dev/null
++++ b/package/network/config/luci-app-be5000-temp/po/es/be5000-temp.po
+@@ -0,0 +1,37 @@
++msgid ""
++msgstr ""
++"Content-Type: text/plain; charset=UTF-8\n"
++"Language: es\n"
++
++msgid "CPU"
++msgstr "CPU"
++
++msgid "SoC"
++msgstr "SoC"
++
++msgid "Temperature"
++msgstr "Temperatura"
++
++msgid "Wi-Fi"
++msgstr "Wi-Fi"
++
++msgid "24-hour history"
++msgstr "Historial de 24 horas"
++
++msgid "Maximum"
++msgstr "Máximo"
++
++msgid "Minimum"
++msgstr "Mínimo"
++
++msgid "No readings yet: the first one appears within a minute."
++msgstr "Aún no hay lecturas: la primera aparecerá en un minuto."
++
++msgid "Now"
++msgstr "Ahora"
++
++msgid "Sensor"
++msgstr "Sensor"
++
++msgid "The last 24 hours, one reading a minute. The history is kept in memory and starts over after a reboot."
++msgstr "Las últimas 24 horas, una lectura por minuto. El historial se guarda en memoria y empieza de nuevo tras reiniciar."
+diff --git a/package/network/config/luci-app-be5000-temp/po/fr/be5000-temp.po b/package/network/config/luci-app-be5000-temp/po/fr/be5000-temp.po
+new file mode 100644
+index 0000000000000000000000000000000000000000..4fa1a61e8839562337c18299b8a89a4179e89788
+--- /dev/null
++++ b/package/network/config/luci-app-be5000-temp/po/fr/be5000-temp.po
+@@ -0,0 +1,37 @@
++msgid ""
++msgstr ""
++"Content-Type: text/plain; charset=UTF-8\n"
++"Language: fr\n"
++
++msgid "CPU"
++msgstr "CPU"
++
++msgid "SoC"
++msgstr "SoC"
++
++msgid "Temperature"
++msgstr "Température"
++
++msgid "Wi-Fi"
++msgstr "Wi-Fi"
++
++msgid "24-hour history"
++msgstr "Historique sur 24 heures"
++
++msgid "Maximum"
++msgstr "Maximum"
++
++msgid "Minimum"
++msgstr "Minimum"
++
++msgid "No readings yet: the first one appears within a minute."
++msgstr "Aucune mesure pour l’instant : la première apparaît dans la minute."
++
++msgid "Now"
++msgstr "Maintenant"
++
++msgid "Sensor"
++msgstr "Capteur"
++
++msgid "The last 24 hours, one reading a minute. The history is kept in memory and starts over after a reboot."
++msgstr "Les dernières 24 heures, une mesure par minute. L’historique est gardé en mémoire et repart de zéro après un redémarrage."
+diff --git a/package/network/config/luci-app-be5000-temp/po/pt_BR/be5000-temp.po b/package/network/config/luci-app-be5000-temp/po/pt_BR/be5000-temp.po
+new file mode 100644
+index 0000000000000000000000000000000000000000..fe73e70202576d6ae189b8c8ed5e4b45f5718ea6
+--- /dev/null
++++ b/package/network/config/luci-app-be5000-temp/po/pt_BR/be5000-temp.po
+@@ -0,0 +1,37 @@
++msgid ""
++msgstr ""
++"Content-Type: text/plain; charset=UTF-8\n"
++"Language: pt_BR\n"
++
++msgid "CPU"
++msgstr "CPU"
++
++msgid "SoC"
++msgstr "SoC"
++
++msgid "Temperature"
++msgstr "Temperatura"
++
++msgid "Wi-Fi"
++msgstr "Wi-Fi"
++
++msgid "24-hour history"
++msgstr "Histórico de 24 horas"
++
++msgid "Maximum"
++msgstr "Máximo"
++
++msgid "Minimum"
++msgstr "Mínimo"
++
++msgid "No readings yet: the first one appears within a minute."
++msgstr "Ainda não há leituras: a primeira aparece em até um minuto."
++
++msgid "Now"
++msgstr "Agora"
++
++msgid "Sensor"
++msgstr "Sensor"
++
++msgid "The last 24 hours, one reading a minute. The history is kept in memory and starts over after a reboot."
++msgstr "As últimas 24 horas, uma leitura por minuto. O histórico fica na memória e recomeça após uma reinicialização."
+diff --git a/package/network/config/luci-app-be5000-temp/po/ru/be5000-temp.po b/package/network/config/luci-app-be5000-temp/po/ru/be5000-temp.po
+new file mode 100644
+index 0000000000000000000000000000000000000000..e69885f725e80e1d8adb84365e15cc58173876e5
+--- /dev/null
++++ b/package/network/config/luci-app-be5000-temp/po/ru/be5000-temp.po
+@@ -0,0 +1,37 @@
++msgid ""
++msgstr ""
++"Content-Type: text/plain; charset=UTF-8\n"
++"Language: ru\n"
++
++msgid "CPU"
++msgstr "Процессор"
++
++msgid "SoC"
++msgstr "Чип"
++
++msgid "Temperature"
++msgstr "Температура"
++
++msgid "Wi-Fi"
++msgstr "Wi-Fi"
++
++msgid "24-hour history"
++msgstr "История за сутки"
++
++msgid "Maximum"
++msgstr "Максимум"
++
++msgid "Minimum"
++msgstr "Минимум"
++
++msgid "No readings yet: the first one appears within a minute."
++msgstr "Измерений пока нет: первое появится в течение минуты."
++
++msgid "Now"
++msgstr "Сейчас"
++
++msgid "Sensor"
++msgstr "Датчик"
++
++msgid "The last 24 hours, one reading a minute. The history is kept in memory and starts over after a reboot."
++msgstr "Последние 24 часа, одно измерение в минуту. История хранится в памяти и после перезагрузки начинается заново."
+diff --git a/package/network/config/luci-app-be5000-temp/po/templates/be5000-temp.pot b/package/network/config/luci-app-be5000-temp/po/templates/be5000-temp.pot
+new file mode 100644
+index 0000000000000000000000000000000000000000..21d0499a15ec0bc6de7a40778b9620a908009116
+--- /dev/null
++++ b/package/network/config/luci-app-be5000-temp/po/templates/be5000-temp.pot
+@@ -0,0 +1,35 @@
++msgid ""
++msgstr "Content-Type: text/plain; charset=UTF-8"
++
++msgid "CPU"
++msgstr ""
++
++msgid "SoC"
++msgstr ""
++
++msgid "Temperature"
++msgstr ""
++
++msgid "Wi-Fi"
++msgstr ""
++
++msgid "24-hour history"
++msgstr ""
++
++msgid "Maximum"
++msgstr ""
++
++msgid "Minimum"
++msgstr ""
++
++msgid "No readings yet: the first one appears within a minute."
++msgstr ""
++
++msgid "Now"
++msgstr ""
++
++msgid "Sensor"
++msgstr ""
++
++msgid "The last 24 hours, one reading a minute. The history is kept in memory and starts over after a reboot."
++msgstr ""
+diff --git a/package/network/config/luci-app-be5000-temp/po/uk/be5000-temp.po b/package/network/config/luci-app-be5000-temp/po/uk/be5000-temp.po
+new file mode 100644
+index 0000000000000000000000000000000000000000..83685531613e3026b503756fcf78580e3e52aedc
+--- /dev/null
++++ b/package/network/config/luci-app-be5000-temp/po/uk/be5000-temp.po
+@@ -0,0 +1,37 @@
++msgid ""
++msgstr ""
++"Content-Type: text/plain; charset=UTF-8\n"
++"Language: uk\n"
++
++msgid "CPU"
++msgstr "Процесор"
++
++msgid "SoC"
++msgstr "Чип"
++
++msgid "Temperature"
++msgstr "Температура"
++
++msgid "Wi-Fi"
++msgstr "Wi-Fi"
++
++msgid "24-hour history"
++msgstr "Історія за добу"
++
++msgid "Maximum"
++msgstr "Максимум"
++
++msgid "Minimum"
++msgstr "Мінімум"
++
++msgid "No readings yet: the first one appears within a minute."
++msgstr "Вимірювань ще немає: перше з’явиться протягом хвилини."
++
++msgid "Now"
++msgstr "Зараз"
++
++msgid "Sensor"
++msgstr "Датчик"
++
++msgid "The last 24 hours, one reading a minute. The history is kept in memory and starts over after a reboot."
++msgstr "Останні 24 години, одне вимірювання на хвилину. Історія зберігається в пам’яті й після перезавантаження починається знову."
+diff --git a/package/network/config/luci-app-be5000-temp/po/zh_Hans/be5000-temp.po b/package/network/config/luci-app-be5000-temp/po/zh_Hans/be5000-temp.po
+new file mode 100644
+index 0000000000000000000000000000000000000000..e9522b35b33623ec0196edecf1b9c5cd9a135073
+--- /dev/null
++++ b/package/network/config/luci-app-be5000-temp/po/zh_Hans/be5000-temp.po
+@@ -0,0 +1,37 @@
++msgid ""
++msgstr ""
++"Content-Type: text/plain; charset=UTF-8\n"
++"Language: zh_Hans\n"
++
++msgid "CPU"
++msgstr "CPU"
++
++msgid "SoC"
++msgstr "SoC"
++
++msgid "Temperature"
++msgstr "温度"
++
++msgid "Wi-Fi"
++msgstr "Wi-Fi"
++
++msgid "24-hour history"
++msgstr "24 小时历史"
++
++msgid "Maximum"
++msgstr "最高"
++
++msgid "Minimum"
++msgstr "最低"
++
++msgid "No readings yet: the first one appears within a minute."
++msgstr "暂无读数：第一个读数将在一分钟内出现。"
++
++msgid "Now"
++msgstr "当前"
++
++msgid "Sensor"
++msgstr "传感器"
++
++msgid "The last 24 hours, one reading a minute. The history is kept in memory and starts over after a reboot."
++msgstr "最近 24 小时，每分钟记录一次。历史保存在内存中，重启后重新开始。"
+diff --git a/package/network/config/luci-app-be5000-temp/root/etc/init.d/be5000-templog b/package/network/config/luci-app-be5000-temp/root/etc/init.d/be5000-templog
+new file mode 100755
+index 0000000000000000000000000000000000000000..11ea83311c6c8887589bea549798f3edf2940e78
+--- /dev/null
++++ b/package/network/config/luci-app-be5000-temp/root/etc/init.d/be5000-templog
+@@ -0,0 +1,11 @@
++#!/bin/sh /etc/rc.common
++
++START=99
++USE_PROCD=1
++
++start_service() {
++	procd_open_instance
++	procd_set_param command /usr/sbin/be5000-templog
++	procd_set_param respawn
++	procd_close_instance
++}
+diff --git a/package/network/config/luci-app-be5000-temp/root/usr/sbin/be5000-templog b/package/network/config/luci-app-be5000-temp/root/usr/sbin/be5000-templog
+new file mode 100755
+index 0000000000000000000000000000000000000000..39815bed13649903725db59b136fa441b82126ec
+--- /dev/null
++++ b/package/network/config/luci-app-be5000-temp/root/usr/sbin/be5000-templog
+@@ -0,0 +1,40 @@
++#!/bin/sh
++# Record the CPU, SoC and Wi-Fi temperatures once a minute.
++# The log lives in RAM and keeps the last 24 hours: "time cpu soc wifi",
++# temperatures in millidegrees, "-" when a sensor is missing.
++
++LOG=/tmp/be5000-temp.log
++KEEP=1440
++
++wifi_sensor() {
++	local d
++
++	for d in /sys/class/hwmon/hwmon*; do
++		case "$(cat "$d/name" 2>/dev/null)" in
++		mt7996*) echo "$d/temp1_input"; return ;;
++		esac
++	done
++}
++
++n=0
++wifi=
++
++while :; do
++	# the Wi-Fi driver may load later or come back under another hwmon
++	[ -r "$wifi" ] || wifi=$(wifi_sensor)
++
++	cpu=$(cat /sys/class/thermal/thermal_zone0/temp 2>/dev/null)
++	soc=$(cat /sys/class/thermal/thermal_zone1/temp 2>/dev/null)
++	wl=
++	[ -n "$wifi" ] && wl=$(cat "$wifi" 2>/dev/null)
++
++	echo "$(date +%s) ${cpu:--} ${soc:--} ${wl:--}" >> "$LOG"
++
++	n=$((n + 1))
++	if [ "$n" -ge 60 ]; then
++		n=0
++		tail -n "$KEEP" "$LOG" > "$LOG.new" && mv "$LOG.new" "$LOG"
++	fi
++
++	sleep 60
++done
+diff --git a/package/network/config/luci-app-be5000-temp/root/usr/share/luci/menu.d/luci-app-be5000-temp.json b/package/network/config/luci-app-be5000-temp/root/usr/share/luci/menu.d/luci-app-be5000-temp.json
+new file mode 100644
+index 0000000000000000000000000000000000000000..5dbe48ccaacd1378968018f6b92e0ee2700af258
+--- /dev/null
++++ b/package/network/config/luci-app-be5000-temp/root/usr/share/luci/menu.d/luci-app-be5000-temp.json
+@@ -0,0 +1,13 @@
++{
++	"admin/status/realtime/temperature": {
++		"title": "Temperature",
++		"order": 5,
++		"action": {
++			"type": "view",
++			"path": "be5000-temp/history"
++		},
++		"depends": {
++			"acl": [ "luci-app-be5000-temp" ]
++		}
++	}
++}
+diff --git a/package/network/config/luci-app-be5000-temp/root/usr/share/rpcd/acl.d/luci-app-be5000-temp.json b/package/network/config/luci-app-be5000-temp/root/usr/share/rpcd/acl.d/luci-app-be5000-temp.json
+new file mode 100644
+index 0000000000000000000000000000000000000000..132aa8dfb96c5397e2b9aa939b98b258a4b8e241
+--- /dev/null
++++ b/package/network/config/luci-app-be5000-temp/root/usr/share/rpcd/acl.d/luci-app-be5000-temp.json
+@@ -0,0 +1,16 @@
++{
++	"luci-app-be5000-temp": {
++		"description": "Grant access to the temperature sensors",
++		"read": {
++			"file": {
++				"/tmp/be5000-temp.log": [ "read" ],
++				"/sys/class/thermal/thermal_zone*/temp": [ "read" ],
++				"/sys/class/hwmon/hwmon*/name": [ "read" ],
++				"/sys/class/hwmon/hwmon*/temp1_input": [ "read" ],
++				"/sys/devices/virtual/thermal/thermal_zone*/temp": [ "read" ],
++				"/sys/devices/platform/soc/*/ieee80211/phy*/hwmon*/name": [ "read" ],
++				"/sys/devices/platform/soc/*/ieee80211/phy*/hwmon*/temp1_input": [ "read" ]
++			}
++		}
++	}
++}

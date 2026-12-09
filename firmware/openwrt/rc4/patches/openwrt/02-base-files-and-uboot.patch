@@ -1,0 +1,2607 @@
+diff --git a/package/base-files/files/lib/preinit/80_mount_root b/package/base-files/files/lib/preinit/80_mount_root
+index 0a819a4c2a1a579c2248e899940497e9888e1fc5..647625a061f3fd825f70c2fcc9efe5c272f3f251 100644
+--- a/package/base-files/files/lib/preinit/80_mount_root
++++ b/package/base-files/files/lib/preinit/80_mount_root
+@@ -34,7 +34,7 @@ compose_rootfs_mount_options() {
+ }
+ 
+ do_mount_root() {
+-	mount_root start "$(compose_rootfs_mount_options)"
++	mount_root "${PREINIT_MOUNT_ROOT_MODE:-start}" "$(compose_rootfs_mount_options)"
+ 	boot_run_hook preinit_mount_root
+ 	[ -f /sysupgrade.tgz -o -f /tmp/sysupgrade.tar ] && {
+ 		echo "- config restore -"
+diff --git a/package/base-files/files/lib/upgrade/do_stage2 b/package/base-files/files/lib/upgrade/do_stage2
+index 0e3244574353c8a5c25415ccb3a7a0b3530caca6..d1103d093d520a64af3f7ad6315d3017bbd04202 100755
+--- a/package/base-files/files/lib/upgrade/do_stage2
++++ b/package/base-files/files/lib/upgrade/do_stage2
+@@ -6,7 +6,11 @@ include /lib/upgrade
+ 
+ v "Performing system upgrade..."
+ if type 'platform_do_upgrade' >/dev/null 2>/dev/null; then
+-	platform_do_upgrade "$IMAGE"
++	if ! platform_do_upgrade "$IMAGE" && [ "$PLATFORM_CHECK_UPGRADE_STATUS" = 1 ]; then
++		v "Sysupgrade failed"
++		sync
++		exit 1
++	fi
+ else
+ 	default_do_upgrade "$IMAGE"
+ fi
+diff --git a/package/base-files/files/lib/upgrade/stage2 b/package/base-files/files/lib/upgrade/stage2
+index 5ce0b3549cf68d523bab774e01841044fd558c19..3edf929507e95f767e1e14196cb792fb1605b966 100755
+--- a/package/base-files/files/lib/upgrade/stage2
++++ b/package/base-files/files/lib/upgrade/stage2
+@@ -163,7 +163,10 @@ sleep 6
+ echo 3 > /proc/sys/vm/drop_caches
+ 
+ if [ -n "$IMAGE" ] && type 'platform_pre_upgrade' >/dev/null 2>/dev/null; then
+-	platform_pre_upgrade "$IMAGE"
++	if ! platform_pre_upgrade "$IMAGE" && [ "$PLATFORM_CHECK_UPGRADE_STATUS" = 1 ]; then
++		v "Platform pre-upgrade check failed"
++		exit 1
++	fi
+ fi
+ 
+ if [ -n "$(rootfs_type)" ]; then
+diff --git a/package/boot/uboot-airoha/Makefile b/package/boot/uboot-airoha/Makefile
+index bded069c2303a45877a3dfa45f407ab398bb74e4..40333e6a3ad7fb6ab35f3c57bac78e20571540c2 100644
+--- a/package/boot/uboot-airoha/Makefile
++++ b/package/boot/uboot-airoha/Makefile
+@@ -88,7 +88,23 @@ define U-Boot/en7523_rfb
+   BL31_IMAGE:=en7523-bl31.bin
+ endef
+ 
++define U-Boot/an7563_rfb
++  NAME:=AN7563 Reference Board
++  UBOOT_CONFIG:=an7563_evb
++  BUILD_DEVICES:=airoha_an7563-evb
++  BUILD_SUBTARGET:=an7563
++endef
++
++define U-Boot/an7563_xiaomi_be5000
++  NAME:=Xiaomi BE5000
++  UBOOT_CONFIG:=an7563_xiaomi_be5000
++  BUILD_DEVICES:=xiaomi_be5000
++  BUILD_SUBTARGET:=an7563
++endef
++
+ UBOOT_TARGETS := \
++	an7563_rfb \
++	an7563_xiaomi_be5000 \
+ 	an7581_gemtek_w1700k \
+ 	an7581_gemtek_xr1710g \
+ 	an7581_nokia_valyrian \
+@@ -125,6 +141,9 @@ endef
+ 
+ define Build/InstallDev
+ 	$(INSTALL_DIR) $(STAGING_DIR_IMAGE)
++ifneq ($(filter an7563_%,$(BUILD_VARIANT)),)
++	$(INSTALL_DATA) $(PKG_BUILD_DIR)/u-boot.bin $(STAGING_DIR_IMAGE)/$(BUILD_VARIANT)-u-boot.bin
++endif
+ 	$(INSTALL_DATA) $(PKG_BUILD_DIR)/u-boot.$(if $(LZMA_COMPRESS),lzma,bin) \
+ 		$(STAGING_DIR_IMAGE)/$(BUILD_VARIANT)-u-boot.$(if $(LZMA_COMPRESS),lzma,bin)
+ 	$(INSTALL_DATA) $(PKG_BUILD_DIR)/u-boot.dtb \
+diff --git a/package/boot/uboot-airoha/patches/310-airoha-add-support-for-Airoha-AN7563-SoC.patch b/package/boot/uboot-airoha/patches/310-airoha-add-support-for-Airoha-AN7563-SoC.patch
+new file mode 100644
+index 0000000000000000000000000000000000000000..526d878a2edd510d77316ab2bfaac6087e2206d7
+--- /dev/null
++++ b/package/boot/uboot-airoha/patches/310-airoha-add-support-for-Airoha-AN7563-SoC.patch
+@@ -0,0 +1,713 @@
++From: Ray Liu <ray.xy.liu@gmail.com>
++Subject: [PATCH] airoha: add support for Airoha AN7563/AN7552 SoC
++
++The Airoha AN7563 (a.k.a. AN7552) is treated here as an EN7581
++derivative on the I/O side: chip-SCU and SCU register layouts (in
++particular the IOMUX_1 register at chip-SCU offset 0x214) match
++EN7581 rather than EN7523. The CPU side, however, is a dual
++Cortex-A53 cluster running ARMv8 in 32-bit AArch32 mode, which
++keeps the ARMv7-A code path used by EN7523.
++
++To make AN7563 reuse the EN7581 SCU / clock / reset descriptor
++tables, the SCU nodes carry both an AN7563-specific compatible and
++an "airoha,en7581-{chip-,}scu" fallback. clk-airoha and
++reset-airoha already match the EN7581 fallback compatible, so no
++new driver-side entries are required for AN7563.
++
++  * Kconfig selects CPU_V7A + ARMV7_SET_CORTEX_SMPEN (no ARM64).
++  * arch/arm/mach-airoha/an7563/init.c follows the EN7523 ARMv7
++    init shape: fdtdec_setup_memory_banksize(), no armv8/mmu
++    mm_region table, direct SCU register write for reset_cpu().
++  * arch/arm/mach-airoha/an7563/scu-regmap.c follows the AN7581
++    pattern: ofnode_by_compatible() + syscon_node_to_regmap()
++    against the "airoha,en7581-chip-scu" / "airoha,en7581-scu"
++    fallback compatibles.
++  * arch/arm/dts/an7563.dtsi mirrors the EN7581 SCU layout: a
++    standalone "airoha,en7581-chip-scu" syscon at 0x1fa20000 and a
++    separate "airoha,en7581-scu" clock-controller at 0x1fb00000,
++    each preceded by an AN7563-specific compatible. Reset cells
++    use EN7581_*_RST IDs so they match the en7581 reset map used
++    by reset-airoha.
++  * configs/an7563_evb_defconfig clones en7523_evb_defconfig with
++    TARGET flipped, default device tree pointed at an7563-evb,
++    CONFIG_SYSCON enabled, raw MTD environment storage, no unused
++    UBI command / driver support, LZMA decompression and a larger
++    bootm buffer for OpenWrt FIT images.
++
++Signed-off-by: Ray Liu <ray.xy.liu@gmail.com>
++Signed-off-by: Iscle <albertiscle9@gmail.com>
++---
++diff --git a/arch/arm/dts/an7563-evb.dts b/arch/arm/dts/an7563-evb.dts
++new file mode 100644
++index 0000000..c6b2806
++--- /dev/null
+++++ b/arch/arm/dts/an7563-evb.dts
++@@ -0,0 +1,76 @@
+++// SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+++/dts-v1/;
+++
+++/* Bootloader installs ATF here (BL31 resident region, ~256 KiB). */
+++/memreserve/ 0x80000000 0x88000;
+++
+++#include "an7563.dtsi"
+++
+++/ {
+++	model = "Airoha AN7563 Evaluation Board";
+++	compatible = "airoha,an7563-evb", "airoha,an7563", "airoha,an7552";
+++
+++	aliases {
+++		serial0 = &uart1;
+++	};
+++
+++	chosen {
+++		bootargs = "console=ttyS0,115200 earlycon";
+++		stdout-path = "serial0:115200n8";
+++	};
+++
+++	memory@80000000 {
+++		device_type = "memory";
+++		reg = <0x80000000 0x20000000>;
+++	};
+++};
+++
+++&gpio0 {
+++	status = "okay";
+++};
+++
+++&gpio1 {
+++	status = "okay";
+++};
+++
+++&pcie0 {
+++	status = "okay";
+++};
+++
+++&pcie1 {
+++	status = "okay";
+++};
+++
+++&snfi {
+++	status = "okay";
+++};
+++
+++&spi_nand {
+++	partitions {
+++		compatible = "fixed-partitions";
+++		#address-cells = <1>;
+++		#size-cells = <1>;
+++
+++		partition@0 {
+++			label = "u-boot";
+++			reg = <0x0 0x7c000>;
+++			read-only;
+++		};
+++
+++		partition@1 {
+++			label = "u-boot-env";
+++			reg = <0x7c000 0x4000>;
+++		};
+++
+++		partition@2 {
+++			label = "art";
+++			reg = <0x80000 0x40000>;
+++			read-only;
+++		};
+++
+++		partition@3 {
+++			label = "firmware";
+++			reg = <0xc0000 0x4000000>;
+++		};
+++	};
+++};
++diff --git a/arch/arm/dts/an7563.dtsi b/arch/arm/dts/an7563.dtsi
++new file mode 100644
++index 0000000..1456aa4
++--- /dev/null
+++++ b/arch/arm/dts/an7563.dtsi
++@@ -0,0 +1,265 @@
+++// SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+++/*
+++ * Airoha AN7563 / AN7552 SoC dtsi.
+++ *
+++ * AN7563 is a dual Cortex-A53 cluster running ARMv8 in 32-bit AArch32
+++ * mode (ARMv7-A code path) but its chip-SCU and SCU register windows
+++ * follow the EN7581 layout, in particular the IOMUX_1 register at
+++ * chip-SCU offset 0x214 which differs from EN7523 (0x210).
+++ *
+++ * The two SCU nodes therefore carry an AN7563-specific compatible
+++ * followed by the EN7581 fallback compatibles, which is what
+++ * clk-airoha / reset-airoha and the AN7563 mach-airoha glue match
+++ * against to share the EN7581 clock / reset descriptor tables.
+++ */
+++
+++#include <dt-bindings/interrupt-controller/irq.h>
+++#include <dt-bindings/interrupt-controller/arm-gic.h>
+++#include <dt-bindings/gpio/gpio.h>
+++#include <dt-bindings/clock/en7523-clk.h>
+++#include <dt-bindings/reset/airoha,en7581-reset.h>
+++
+++/ {
+++	interrupt-parent = <&gic>;
+++	#address-cells = <1>;
+++	#size-cells = <1>;
+++
+++	reserved-memory {
+++		#address-cells = <1>;
+++		#size-cells = <1>;
+++		ranges;
+++
+++		atf-reserved-memory@80000000 {
+++			no-map;
+++			reg = <0x80000000 0x88000>;
+++		};
+++	};
+++
+++	psci {
+++		compatible = "arm,psci-0.2";
+++		method = "smc";
+++	};
+++
+++	cpus {
+++		#address-cells = <1>;
+++		#size-cells = <0>;
+++
+++		cpu-map {
+++			cluster0 {
+++				core0 {
+++					cpu = <&cpu0>;
+++				};
+++				core1 {
+++					cpu = <&cpu1>;
+++				};
+++			};
+++		};
+++
+++		cpu0: cpu@0 {
+++			device_type = "cpu";
+++			compatible = "arm,cortex-a53";
+++			reg = <0x0>;
+++			enable-method = "psci";
+++			clock-frequency = <80000000>;
+++			next-level-cache = <&L2_0>;
+++		};
+++
+++		cpu1: cpu@1 {
+++			device_type = "cpu";
+++			compatible = "arm,cortex-a53";
+++			reg = <0x1>;
+++			enable-method = "psci";
+++			clock-frequency = <80000000>;
+++			next-level-cache = <&L2_0>;
+++		};
+++
+++		L2_0: l2-cache0 {
+++			compatible = "cache";
+++			cache-level = <2>;
+++			cache-unified;
+++		};
+++	};
+++
+++	chip_scu: syscon@1fa20000 {
+++		compatible = "airoha,an7563-chip-scu",
+++			     "airoha,en7581-chip-scu",
+++			     "syscon";
+++		reg = <0x1fa20000 0x388>;
+++	};
+++
+++	scuclk: clock-controller@1fb00000 {
+++		compatible = "airoha,an7563-scu",
+++			     "airoha,en7581-scu",
+++			     "syscon";
+++		reg = <0x1fb00000 0x970>;
+++		#clock-cells = <1>;
+++		#reset-cells = <1>;
+++	};
+++
+++	gic: interrupt-controller@9000000 {
+++		compatible = "arm,gic-v3";
+++		interrupt-controller;
+++		#interrupt-cells = <3>;
+++		#address-cells = <1>;
+++		#size-cells = <1>;
+++		reg = <0x09000000 0x20000>,
+++		      <0x09080000 0x80000>,
+++		      <0x09400000 0x2000>,
+++		      <0x09500000 0x2000>,
+++		      <0x09600000 0x20000>;
+++		interrupts = <GIC_PPI 9 IRQ_TYPE_LEVEL_LOW>;
+++	};
+++
+++	timer {
+++		compatible = "arm,armv8-timer";
+++		interrupt-parent = <&gic>;
+++		interrupts = <GIC_PPI 13 IRQ_TYPE_LEVEL_LOW>,
+++			     <GIC_PPI 14 IRQ_TYPE_LEVEL_LOW>,
+++			     <GIC_PPI 11 IRQ_TYPE_LEVEL_LOW>,
+++			     <GIC_PPI 10 IRQ_TYPE_LEVEL_LOW>;
+++	};
+++
+++	uart1: serial@1fbf0000 {
+++		compatible = "ns16550";
+++		reg = <0x1fbf0000 0x30>;
+++		reg-io-width = <4>;
+++		reg-shift = <2>;
+++		interrupts = <GIC_SPI 18 IRQ_TYPE_LEVEL_HIGH>;
+++		clock-frequency = <1843200>;
+++		bootph-all;
+++		status = "okay";
+++	};
+++
+++	gpio0: gpio@1fbf0200 {
+++		compatible = "airoha,en7523-gpio";
+++		reg = <0x1fbf0204 0x4>,
+++		      <0x1fbf0200 0x4>,
+++		      <0x1fbf0220 0x4>,
+++		      <0x1fbf0214 0x4>;
+++		gpio-controller;
+++		#gpio-cells = <2>;
+++	};
+++
+++	gpio1: gpio@1fbf0270 {
+++		compatible = "airoha,en7523-gpio";
+++		reg = <0x1fbf0270 0x4>,
+++		      <0x1fbf0260 0x4>,
+++		      <0x1fbf0264 0x4>,
+++		      <0x1fbf0278 0x4>;
+++		gpio-controller;
+++		#gpio-cells = <2>;
+++	};
+++
+++	eth: ethernet@1fb50000 {
+++		compatible = "airoha,en7523-eth";
+++		reg = <0x1fb50000 0x2600>,
+++		      <0x1fb54000 0x2000>,
+++		      <0x1fb56000 0x2000>;
+++		reg-names = "fe", "qdma0", "qdma1";
+++
+++		resets = <&scuclk EN7581_FE_RST>,
+++			 <&scuclk EN7581_FE_PDMA_RST>,
+++			 <&scuclk EN7581_FE_QDMA_RST>,
+++			 <&scuclk EN7581_DUAL_HSI0_MAC_RST>,
+++			 <&scuclk EN7581_DUAL_HSI1_MAC_RST>,
+++			 <&scuclk EN7581_HSI_MAC_RST>;
+++		reset-names = "fe", "pdma", "qdma",
+++			      "hsi0-mac", "hsi1-mac", "hsi-mac";
+++		#address-cells = <1>;
+++		#size-cells = <0>;
+++
+++		ethernet@1 {
+++			compatible = "airoha,eth-mac";
+++			reg = <1>;
+++			phy-mode = "internal";
+++		};
+++	};
+++
+++	switch: switch@1fb58000 {
+++		compatible = "airoha,en7523-switch";
+++		reg = <0x1fb58000 0x8000>;
+++
+++		mdio: mdio {
+++			#address-cells = <1>;
+++			#size-cells = <0>;
+++		};
+++	};
+++
+++	snfi: spi@1fa10000 {
+++		compatible = "airoha,en7523-snand", "airoha,en7581-snand";
+++		reg = <0x1fa10000 0x140>,
+++		      <0x1fa11000 0x600>;
+++
+++		clocks = <&scuclk EN7523_CLK_SPI>;
+++		clock-names = "spi";
+++
+++		#address-cells = <1>;
+++		#size-cells = <0>;
+++
+++		spi_nand: nand@0 {
+++			compatible = "spi-nand";
+++			reg = <0>;
+++			spi-max-frequency = <50000000>;
+++			spi-tx-bus-width = <1>;
+++			spi-rx-bus-width = <2>;
+++		};
+++	};
+++
+++	pcie0: pcie@1fa91000 {
+++		compatible = "airoha,en7523-pcie", "mediatek,mt7622-pcie";
+++		device_type = "pci";
+++		reg = <0x1fa91000 0x1000>;
+++		reg-names = "port0";
+++		linux,pci-domain = <0>;
+++		#address-cells = <3>;
+++		#size-cells = <2>;
+++		interrupts = <GIC_SPI 39 IRQ_TYPE_LEVEL_HIGH>;
+++		interrupt-names = "pcie_irq";
+++		clocks = <&scuclk EN7523_CLK_PCIE>;
+++		clock-names = "sys_ck0";
+++		bus-range = <0x00 0xff>;
+++		ranges = <0x82000000 0 0x20000000  0x20000000  0 0x8000000>;
+++		status = "disabled";
+++
+++		#interrupt-cells = <1>;
+++		interrupt-map-mask = <0 0 0 7>;
+++		interrupt-map = <0 0 0 1 &pcie_intc0 0>,
+++				<0 0 0 2 &pcie_intc0 1>,
+++				<0 0 0 3 &pcie_intc0 2>,
+++				<0 0 0 4 &pcie_intc0 3>;
+++		pcie_intc0: interrupt-controller {
+++			interrupt-controller;
+++			#address-cells = <0>;
+++			#interrupt-cells = <1>;
+++		};
+++	};
+++
+++	pcie1: pcie@1fa92000 {
+++		compatible = "airoha,en7523-pcie", "mediatek,mt7622-pcie";
+++		device_type = "pci";
+++		reg = <0x1fa92000 0x1000>;
+++		reg-names = "port1";
+++		linux,pci-domain = <1>;
+++		#address-cells = <3>;
+++		#size-cells = <2>;
+++		interrupts = <GIC_SPI 40 IRQ_TYPE_LEVEL_HIGH>;
+++		interrupt-names = "pcie_irq";
+++		clocks = <&scuclk EN7523_CLK_PCIE>;
+++		clock-names = "sys_ck1";
+++		bus-range = <0x00 0xff>;
+++		ranges = <0x82000000 0 0x28000000  0x28000000  0 0x8000000>;
+++		status = "disabled";
+++
+++		#interrupt-cells = <1>;
+++		interrupt-map-mask = <0 0 0 7>;
+++		interrupt-map = <0 0 0 1 &pcie_intc1 0>,
+++				<0 0 0 2 &pcie_intc1 1>,
+++				<0 0 0 3 &pcie_intc1 2>,
+++				<0 0 0 4 &pcie_intc1 3>;
+++		pcie_intc1: interrupt-controller {
+++			interrupt-controller;
+++			#address-cells = <0>;
+++			#interrupt-cells = <1>;
+++		};
+++	};
+++};
++diff --git a/arch/arm/include/asm/arch-an7563 b/arch/arm/include/asm/arch-an7563
++new file mode 120000
++index 0000000..d2317ed
++--- /dev/null
+++++ b/arch/arm/include/asm/arch-an7563
++@@ -0,0 +1,1 @@
+++arch-airoha
++\ No newline at end of file
++diff --git a/arch/arm/mach-airoha/Kconfig b/arch/arm/mach-airoha/Kconfig
++index 2d74e3c..993e58a 100644
++--- a/arch/arm/mach-airoha/Kconfig
+++++ b/arch/arm/mach-airoha/Kconfig
++@@ -39,22 +39,39 @@ config TARGET_AN7583
++ 	  Peripherals include Gigabit Ethernet, switch, USB3.0 and OTG, PCIe,
++ 	  I2S, PCM, S/PDIF, UART, SPI, I2C, IR TX/RX, and PWM.
++ 
+++config TARGET_AN7563
+++	bool "Airoha AN7563 SoC"
+++	select CPU_V7A
+++	select ARMV7_SET_CORTEX_SMPEN
+++	help
+++	  The Airoha AN7563 (a.k.a. AN7552) is an Airoha SoC built around a
+++	  dual Cortex-A53 cluster running ARMv8 in 32-bit AArch32 mode. It
+++	  shares the EN7581 chip-SCU / SCU register layout (in particular
+++	  the IOMUX_1 register at chip-SCU offset 0x214), so the SCU nodes
+++	  carry an "airoha,en7581-{chip-,}scu" fallback compatible to share
+++	  the EN7581 clock and reset descriptor tables. The CPU side keeps
+++	  the EN7523 ARMv7-A code path because AN7563 boots in AArch32
+++	  mode.
+++
++ endchoice
++ 
++ config SYS_SOC
++ 	default "en7523" if TARGET_EN7523
++ 	default "an7581" if TARGET_AN7581
++ 	default "an7583" if TARGET_AN7583
+++	default "an7563" if TARGET_AN7563
++ 
++ config SYS_BOARD
++ 	default "en7523" if TARGET_EN7523
++ 	default "an7581" if TARGET_AN7581
++ 	default "an7583" if TARGET_AN7583
+++	default "an7563" if TARGET_AN7563
++ 
++ config SYS_CONFIG_NAME
++ 	default "en7523" if TARGET_EN7523
++ 	default "an7581" if TARGET_AN7581
++ 	default "an7583" if TARGET_AN7583
+++	default "an7563" if TARGET_AN7563
++ 
++ endif
++ 
++diff --git a/arch/arm/mach-airoha/Makefile b/arch/arm/mach-airoha/Makefile
++index 51d82ea..caf0d9f 100644
++--- a/arch/arm/mach-airoha/Makefile
+++++ b/arch/arm/mach-airoha/Makefile
++@@ -5,3 +5,4 @@ obj-y	+= cpu.o
++ obj-$(CONFIG_TARGET_EN7523) += en7523/
++ obj-$(CONFIG_TARGET_AN7581) += an7581/
++ obj-$(CONFIG_TARGET_AN7583) += an7583/
+++obj-$(CONFIG_TARGET_AN7563) += an7563/
++diff --git a/arch/arm/mach-airoha/an7563/Makefile b/arch/arm/mach-airoha/an7563/Makefile
++new file mode 100644
++index 0000000..51f978a
++--- /dev/null
+++++ b/arch/arm/mach-airoha/an7563/Makefile
++@@ -0,0 +1,4 @@
+++# SPDX-License-Identifier:	GPL-2.0
+++
+++obj-y += init.o
+++obj-y += scu-regmap.o
++diff --git a/arch/arm/mach-airoha/an7563/init.c b/arch/arm/mach-airoha/an7563/init.c
++new file mode 100644
++index 0000000..c8d3033
++--- /dev/null
+++++ b/arch/arm/mach-airoha/an7563/init.c
++@@ -0,0 +1,38 @@
+++// SPDX-License-Identifier: GPL-2.0
+++/*
+++ * Author: Ray Liu <ray.xy.liu@gmail.com>
+++ *
+++ * AN7563/AN7552 SoC init code.
+++ *
+++ * Mirrors the EN7523 ARMv7 init shape: dual Cortex-A53 cluster running in
+++ * AArch32 mode, no armv8/mmu mm_region table, no aarch64 PSCI helpers.
+++ */
+++
+++#include <fdtdec.h>
+++#include <init.h>
+++#include <sysreset.h>
+++#include <asm/system.h>
+++#include <linux/io.h>
+++
+++int print_cpuinfo(void)
+++{
+++	printf("CPU:   Airoha AN7563/AN7552\n");
+++	return 0;
+++}
+++
+++int dram_init(void)
+++{
+++	return fdtdec_setup_mem_size_base();
+++}
+++
+++int dram_init_banksize(void)
+++{
+++	return fdtdec_setup_memory_banksize();
+++}
+++
+++void __noreturn reset_cpu(void)
+++{
+++	writel(0x80000000, 0x1FB00040);
+++	while (1)
+++		;
+++}
++diff --git a/arch/arm/mach-airoha/an7563/scu-regmap.c b/arch/arm/mach-airoha/an7563/scu-regmap.c
++new file mode 100644
++index 0000000..19e5850
++--- /dev/null
+++++ b/arch/arm/mach-airoha/an7563/scu-regmap.c
++@@ -0,0 +1,38 @@
+++// SPDX-License-Identifier: GPL-2.0+
+++/*
+++ * Author: Ray Liu <ray.xy.liu@gmail.com>
+++ *
+++ * AN7563/AN7552 SCU and chip-SCU regmap helpers.
+++ *
+++ * AN7563 dtsi follows the EN7581 multi-node SCU layout: a standalone
+++ * chip-SCU syscon at 0x1fa20000 and a separate SCU clock-controller
+++ * at 0x1fb00000. Both nodes carry an AN7563-specific compatible
+++ * followed by the EN7581 fallback compatible, so the lookup matches
+++ * "airoha,en7581-{chip-,}scu" and shares the EN7581 driver path.
+++ */
+++
+++#include <syscon.h>
+++#include <linux/err.h>
+++#include <asm/arch/scu-regmap.h>
+++
+++struct regmap *airoha_get_scu_regmap(void)
+++{
+++	ofnode node;
+++
+++	node = ofnode_by_compatible(ofnode_null(), "airoha,en7581-scu");
+++	if (!ofnode_valid(node))
+++		return ERR_PTR(-EINVAL);
+++
+++	return syscon_node_to_regmap(node);
+++}
+++
+++struct regmap *airoha_get_chip_scu_regmap(void)
+++{
+++	ofnode node;
+++
+++	node = ofnode_by_compatible(ofnode_null(), "airoha,en7581-chip-scu");
+++	if (!ofnode_valid(node))
+++		return ERR_PTR(-EINVAL);
+++
+++	return syscon_node_to_regmap(node);
+++}
++diff --git a/board/airoha/an7563/MAINTAINERS b/board/airoha/an7563/MAINTAINERS
++new file mode 100644
++index 0000000..f82d9af
++--- /dev/null
+++++ b/board/airoha/an7563/MAINTAINERS
++@@ -0,0 +1,5 @@
+++AN7563
+++M:	Ray Liu <ray.xy.liu@gmail.com>
+++S:	Maintained
+++N:      airoha
+++N:      an7563
++diff --git a/board/airoha/an7563/Makefile b/board/airoha/an7563/Makefile
++new file mode 100644
++index 0000000..91c9726
++--- /dev/null
+++++ b/board/airoha/an7563/Makefile
++@@ -0,0 +1,3 @@
+++# SPDX-License-Identifier:	GPL-2.0
+++
+++obj-y	+= an7563_rfb.o
++diff --git a/board/airoha/an7563/an7563_rfb.c b/board/airoha/an7563/an7563_rfb.c
++new file mode 100644
++index 0000000..a9b79bb
++--- /dev/null
+++++ b/board/airoha/an7563/an7563_rfb.c
++@@ -0,0 +1,16 @@
+++// SPDX-License-Identifier: GPL-2.0
+++/*
+++ * Author: Ray Liu <ray.xy.liu@gmail.com>
+++ */
+++
+++#include <asm/global_data.h>
+++
+++DECLARE_GLOBAL_DATA_PTR;
+++
+++int board_init(void)
+++{
+++	/* address of boot parameters */
+++	gd->bd->bi_boot_params = CFG_SYS_SDRAM_BASE + 0x100;
+++
+++	return 0;
+++}
++diff --git a/configs/an7563_evb_defconfig b/configs/an7563_evb_defconfig
++new file mode 100644
++index 0000000..fcaecea
++--- /dev/null
+++++ b/configs/an7563_evb_defconfig
++@@ -0,0 +1,74 @@
+++CONFIG_ARM=y
+++CONFIG_SYS_ARCH_TIMER=y
+++CONFIG_ARCH_AIROHA=y
+++CONFIG_POSITION_INDEPENDENT=y
+++CONFIG_TARGET_AN7563=y
+++CONFIG_TEXT_BASE=0x81E00000
+++CONFIG_SYS_MALLOC_F_LEN=0x4000
+++CONFIG_NR_DRAM_BANKS=1
+++CONFIG_ENV_SIZE=0x4000
+++CONFIG_ENV_OFFSET=0x7c000
+++CONFIG_DM_GPIO=y
+++CONFIG_DEFAULT_DEVICE_TREE="an7563-evb"
+++CONFIG_SYS_LOAD_ADDR=0x81800000
+++CONFIG_BUILD_TARGET="u-boot.bin"
+++CONFIG_FIT=y
+++CONFIG_FIT_VERBOSE=y
+++CONFIG_LZMA=y
+++CONFIG_SYS_BOOTM_LEN=0x2000000
+++CONFIG_BOOTDELAY=3
+++CONFIG_DEFAULT_FDT_FILE="an7563-evb"
+++CONFIG_SYS_PBSIZE=1049
+++CONFIG_SYS_CONSOLE_IS_IN_ENV=y
+++# CONFIG_DISPLAY_BOARDINFO is not set
+++CONFIG_HUSH_PARSER=y
+++CONFIG_SYS_PROMPT="U-Boot> "
+++CONFIG_SYS_MAXARGS=8
+++CONFIG_CMD_BOOTZ=y
+++CONFIG_CMD_BOOTMENU=y
+++# CONFIG_CMD_ELF is not set
+++# CONFIG_CMD_XIMG is not set
+++CONFIG_CMD_BIND=y
+++CONFIG_CMD_GPIO=y
+++CONFIG_CMD_MTD=y
+++# CONFIG_CMD_SETEXPR is not set
+++CONFIG_CMD_PING=y
+++CONFIG_CMD_EXT4=y
+++CONFIG_CMD_FAT=y
+++CONFIG_CMD_FS_GENERIC=y
+++CONFIG_CMD_MTDPARTS=y
+++CONFIG_CMD_LOG=y
+++CONFIG_ENV_OVERWRITE=y
+++CONFIG_ENV_IS_IN_MTD=y
+++CONFIG_ENV_RELOC_GD_ENV_ADDR=y
+++CONFIG_ENV_MTD_DEV="spi-nand0"
+++CONFIG_ENV_VARS_UBOOT_RUNTIME_CONFIG=y
+++CONFIG_NET_RANDOM_ETHADDR=y
+++CONFIG_SYS_RX_ETH_BUFFER=8
+++CONFIG_REGMAP=y
+++CONFIG_SYSCON=y
+++CONFIG_CLK=y
+++CONFIG_DMA=y
+++CONFIG_LED=y
+++CONFIG_LED_GPIO=y
+++# CONFIG_MMC is not set
+++CONFIG_MTD=y
+++CONFIG_DM_MTD=y
+++CONFIG_MTD_SPI_NAND=y
+++CONFIG_AIROHA_ETH=y
+++CONFIG_DM_MDIO=y
+++CONFIG_MDIO_MT7531_MMIO=y
+++CONFIG_CMD_MII=y
+++CONFIG_CMD_MDIO=y
+++CONFIG_PHY=y
+++CONFIG_PINCTRL=y
+++CONFIG_PINCONF=y
+++CONFIG_RAM=y
+++CONFIG_DM_SERIAL=y
+++CONFIG_SYS_NS16550=y
+++CONFIG_SPI=y
+++CONFIG_DM_SPI=y
+++CONFIG_AIROHA_SNFI_SPI=y
+++CONFIG_ENV_USE_DEFAULT_ENV_TEXT_FILE=y
+++CONFIG_ENV_DEFAULT_ENV_TEXT_FILE="defenvs/an7563_rfb_env"
+++CONFIG_SHA512=y
++diff --git a/defenvs/an7563_rfb_env b/defenvs/an7563_rfb_env
++new file mode 100644
++index 0000000..716ddc3
++--- /dev/null
+++++ b/defenvs/an7563_rfb_env
++@@ -0,0 +1,6 @@
+++loadaddr=0x81800000
+++ipaddr=192.168.1.1
+++serverip=192.168.1.10
+++bootargs=console=ttyS0,115200n8 earlycon=uart8250,mmio32,0x1fbf0000 root=/dev/mtdblock5 ro rootwait
+++fitsize=0x500000
+++bootcmd=mtd read firmware ${loadaddr} 0 ${fitsize} && bootm ${loadaddr}
++diff --git a/include/configs/an7563.h b/include/configs/an7563.h
++new file mode 100644
++index 0000000..3618b2f
++--- /dev/null
+++++ b/include/configs/an7563.h
++@@ -0,0 +1,19 @@
+++/* SPDX-License-Identifier: GPL-2.0 */
+++/*
+++ * Configuration for Airoha AN7563/AN7552
+++ */
+++
+++#ifndef __AN7563_H
+++#define __AN7563_H
+++
+++#include <linux/sizes.h>
+++
+++#define CFG_SYS_UBOOT_BASE		CONFIG_TEXT_BASE
+++
+++#define CFG_SYS_INIT_RAM_ADDR           CONFIG_TEXT_BASE
+++#define CFG_SYS_INIT_RAM_SIZE           SZ_2M
+++
+++/* DRAM */
+++#define CFG_SYS_SDRAM_BASE		0x80000000
+++
+++#endif
++-- 
++2.43.0
++
+diff --git a/package/boot/uboot-airoha/patches/600-mtd-spi-nand-add-airoha-bmt-support.patch b/package/boot/uboot-airoha/patches/600-mtd-spi-nand-add-airoha-bmt-support.patch
+new file mode 100644
+index 0000000000000000000000000000000000000000..dbf337004bcbab34fe7b5c23a8ed18642666b43e
+--- /dev/null
++++ b/package/boot/uboot-airoha/patches/600-mtd-spi-nand-add-airoha-bmt-support.patch
+@@ -0,0 +1,1489 @@
++From: Ray Liu <ray.xy.liu@gmail.com>
++Subject: [PATCH] mtd: spi-nand: add Airoha NAND Bad Block Management Table
++
++Add a U-Boot SPI-NAND plug-in for the dual BBT + BMT layout
++expected by the Airoha boot ROM. BBT records factory bad blocks
++of the system area and shrinks the visible MTD; BMT records
++runtime bad-to-pool remappings on read/write/erase failure. Both
++tables live in dedicated pool blocks identified by "BMT" / "RAWB"
++signatures plus a checksum, and can be reconstructed from OOB
++metadata.
++
++Plugged into spinand_probe() via airoha_bmt_attach(), gated by
++the "airoha,bmt" DT property and CONFIG_MTD_NAND_AIROHA_BMT
++(default off; per-board opt-in).
++
++Signed-off-by: Ray Liu <ray.xy.liu@gmail.com>
++Signed-off-by: Iscle <albertiscle9@gmail.com>
++---
++--- a/drivers/mtd/nand/Kconfig
+++++ b/drivers/mtd/nand/Kconfig
++@@ -4,3 +4,15 @@ config MTD_NAND_CORE
++ source "drivers/mtd/nand/raw/Kconfig"
++ 
++ source "drivers/mtd/nand/spi/Kconfig"
+++
+++config MTD_NAND_AIROHA_BMT
+++	bool "Support Airoha NAND Bad-block Management Table"
+++	depends on MTD_SPI_NAND
+++	help
+++	  Activate the Airoha-style dual BBT + BMT plug-in for SPI-NAND
+++	  devices whose device-tree node carries the "airoha,bmt" boolean
+++	  property.  The driver mirrors the bootloader/ATF on-flash table
+++	  layout used on parts such as EN7512/EN7521/EN7581 so that the
+++	  visible MTD shrinks by the factory bad-block count and runtime
+++	  bad blocks are remapped into a dedicated pool at the end of
+++	  flash.
++--- a/drivers/mtd/nand/Makefile
+++++ b/drivers/mtd/nand/Makefile
++@@ -5,6 +5,7 @@ nandcore-objs := core.o bbt.o
++ obj-$(CONFIG_MTD_NAND_CORE) += nandcore.o
++ obj-$(CONFIG_MTD_RAW_NAND) += raw/
++ obj-$(CONFIG_MTD_SPI_NAND) += spi/
+++obj-$(CONFIG_MTD_NAND_AIROHA_BMT) += airoha_bmt.o
++ else
++ obj-$(CONFIG_$(PHASE_)NAND_SUPPORT) += raw/
++ endif
++--- /dev/null
+++++ b/drivers/mtd/nand/airoha_bmt.c
++@@ -0,0 +1,1385 @@
+++// SPDX-License-Identifier: GPL-2.0
+++/*
+++ * Airoha NAND Bad Block Management Table for U-Boot
+++ *
+++ * Copyright (c) 2026 Ray Liu <ray.xy.liu@gmail.com>
+++ *
+++ * Stand-alone port of the Linux kernel airoha_bmt driver, tailored for
+++ * U-Boot (no MediaTek BMT framework dependency).  Implements the dual
+++ * BBT + BMT scheme historically used by Airoha (EcoNet) bootloaders /
+++ * ATF on parts such as EN7512/EN7521/EN7581:
+++ *
+++ *   +------------------+----------------+
+++ *   |   System area    |   BMT pool     |
+++ *   +------------------+----------------+
+++ *   0                  system_blks      total_blks
+++ *
+++ * - BBT records the factory raw bad blocks of the system area.  The
+++ *   visible MTD shrinks accordingly and a "skip-bad" lookup table
+++ *   translates logical to physical blocks.
+++ * - BMT records runtime remappings (bad_index -> pool_index), added on
+++ *   read / write / erase failures.
+++ * - Both tables live in dedicated blocks of the pool (BMT scanned from
+++ *   the end, BBT scanned from the start), are identified by a "BMT" /
+++ *   "RAWB" signature plus a checksum, and can be reconstructed by
+++ *   walking the OOB metadata of pool blocks.
+++ *
+++ * Activated when the SPI-NAND device-tree node carries the
+++ * "airoha,bmt" property.  airoha_bmt_attach() is invoked from the
+++ * SPI-NAND probe path; it loads (or rebuilds) the on-flash tables,
+++ * shrinks the visible MTD and overrides the MTD ops with translating
+++ * wrappers that route logical block numbers to their physical
+++ * counterparts.
+++ */
+++
+++#include <dm.h>
+++#include <hang.h>
+++#include <dm/ofnode.h>
+++#include <errno.h>
+++#include <log.h>
+++#include <malloc.h>
+++#include <linux/bitops.h>
+++#include <linux/byteorder/generic.h>
+++#include <linux/compat.h>
+++#include <linux/err.h>
+++#include <linux/kernel.h>
+++#include <linux/mtd/airoha_bmt.h>
+++#include <linux/mtd/mtd.h>
+++#include <linux/printk.h>
+++#include <linux/string.h>
+++#include <linux/types.h>
+++
+++#define AIROHA_BMT_SIG		"BMT"
+++#define AIROHA_BMT_SIG_LEN	3
+++#define AIROHA_BBT_SIG		"RAWB"
+++#define AIROHA_BBT_SIG_LEN	4
+++
+++#define AIROHA_BMT_VERSION	1
+++#define AIROHA_BBT_VERSION	1
+++
+++#define AIROHA_DEFAULT_POOL_PCT	8
+++/*
+++ * Maximum BMT/BBT entry count baked into the boot ROM's on-flash
+++ * table layout for the AN7552 / AN7563 / AN7581 / AN7583 / EN7523 /
+++ * EN7563 / EN7581 SPI-NAND lineage. Diverging from this value
+++ * misaligns entries[] and breaks cross-stage compatibility.
+++ */
+++#define AIROHA_MAX_BMT_ENTRIES	250
+++#define AIROHA_MAX_BBT_ENTRIES	250
+++
+++#define AIROHA_OOB_BADIDX_OFFSET 2
+++#define AIROHA_OOB_BADIDX_SIZE	 2
+++
+++struct airoha_bmt_entry {
+++	__le16 bad_index;
+++	__le16 mapped_index;
+++} __packed;
+++
+++struct airoha_bmt_header {
+++	char	signature[AIROHA_BMT_SIG_LEN];
+++	u8	version;
+++	u8	bad_count;
+++	u8	mapped_count;
+++	u8	checksum;
+++	u8	reserved[13];
+++} __packed;
+++
+++struct airoha_bmt_table {
+++	struct airoha_bmt_header header;
+++	struct airoha_bmt_entry  entries[AIROHA_MAX_BMT_ENTRIES];
+++} __packed;
+++
+++struct airoha_bbt_header {
+++	char	signature[AIROHA_BBT_SIG_LEN];
+++	__le32	checksum;
+++	u8	version;
+++	u8	badblock_count;
+++	u8	reserved[2];
+++} __packed;
+++
+++struct airoha_bbt_table {
+++	struct airoha_bbt_header header;
+++	__le16 entries[AIROHA_MAX_BBT_ENTRIES];
+++} __packed;
+++
+++struct airoha_bmt_ctx {
+++	struct mtd_info *mtd;
+++
+++	int (*orig_read_oob)(struct mtd_info *mtd, loff_t from,
+++			     struct mtd_oob_ops *ops);
+++	int (*orig_write_oob)(struct mtd_info *mtd, loff_t to,
+++			      struct mtd_oob_ops *ops);
+++	int (*orig_erase)(struct mtd_info *mtd, struct erase_info *instr);
+++	int (*orig_block_isbad)(struct mtd_info *mtd, loff_t offs);
+++	int (*orig_block_markbad)(struct mtd_info *mtd, loff_t offs);
+++
+++	void			*buf;
+++	struct airoha_bmt_table	*bmt;
+++	struct airoha_bbt_table	*bbt;
+++	u16			*pbbt;
+++	u8			*data_buf;
+++
+++	u32 total_blks;
+++	u32 system_blks;
+++	u32 pool_blks;
+++	u32 logic_blks;
+++	int bmt_block;
+++	int bbt_block;
+++	/* Still selected by the durable table until remap commit completes. */
+++	int reserved_block;
+++
+++	u32 pg_size;
+++	u32 blk_size;
+++	u16 pg_shift;
+++	u16 blk_shift;
+++	u8  oob_offset;
+++};
+++
+++/*
+++ * Single global instance.  U-Boot only ever has one SPI-NAND device on
+++ * the boot path so a single attached BMT context is sufficient.
+++ */
+++static struct airoha_bmt_ctx ctx;
+++
+++/* -------- Low-level helpers (operate on the original MTD ops) -------- */
+++static loff_t block_addr(int block)
+++{
+++	return (loff_t)block << ctx.blk_shift;
+++}
+++
+++/*
+++ * The boot ROM uses two distinct OOB markers for bad blocks:
+++ *   oob[0] cleared = factory bad block (BAD_BLOCK_RAW)
+++ *   oob[1] cleared = runtime BMT-discovered bad pool block
+++ * The standard SPI-NAND _block_isbad / _block_markbad touch both
+++ * bytes, which would corrupt the distinction; per-marker helpers
+++ * below preserve it. The standard isbad is only used to answer
+++ * "is this block usable at all" (either marker means no).
+++ */
+++
+++/* Either marker. Reads oob[0] AND oob[1] explicitly so a pool
+++ * block previously marked runtime-bad is not re-used as a remap
+++ * target (the stock _block_isbad only consults oob[0]).
+++ */
+++static int airoha_bad_markers(int block)
+++{
+++	u8 fdm[2] = { 0xff, 0xff };
+++	struct mtd_oob_ops ops = {
+++		.mode	 = MTD_OPS_RAW,
+++		.ooboffs = 0,
+++		.ooblen	 = sizeof(fdm),
+++		.oobbuf	 = fdm,
+++	};
+++	int ret;
+++
+++	ret = ctx.orig_read_oob(ctx.mtd, block_addr(block), &ops);
+++	if (ret < 0 && !mtd_is_bitflip(ret))
+++		return ret;
+++	if (ops.oobretlen != sizeof(fdm))
+++		return -EIO;
+++	return fdm[0] != 0xff || fdm[1] != 0xff;
+++}
+++
+++static bool airoha_isbad_any(int block)
+++{
+++	return airoha_bad_markers(block) != 0;
+++}
+++
+++/* Byte-0 only (factory bad-block marker). oob_offset is not applied:
+++ * the factory marker lives at the start of the OOB regardless of the
+++ * BMT-private oob_offset.
+++ */
+++static int airoha_isbad_raw(int block)
+++{
+++	u8 fdm[1];
+++	struct mtd_oob_ops ops = {
+++		.mode	 = MTD_OPS_RAW,
+++		.ooboffs = 0,
+++		.ooblen	 = sizeof(fdm),
+++		.oobbuf	 = fdm,
+++	};
+++	int ret;
+++
+++	ret = ctx.orig_read_oob(ctx.mtd, block_addr(block), &ops);
+++	if (ret < 0 && !mtd_is_bitflip(ret))
+++		return ret;
+++	if (ops.oobretlen != sizeof(fdm))
+++		return -EIO;
+++	return fdm[0] != 0xff;
+++}
+++
+++static int airoha_mark_raw_bad(int block)
+++{
+++	u8 fdm[2] = { 0x00, 0xff };
+++	struct mtd_oob_ops ops = {
+++		.mode	 = MTD_OPS_RAW,
+++		.ooboffs = 0,
+++		.ooblen	 = sizeof(fdm),
+++		.oobbuf	 = fdm,
+++	};
+++	int ret;
+++	ret = ctx.orig_write_oob(ctx.mtd, block_addr(block), &ops);
+++	if (ret)
+++		return ret;
+++	return ops.oobretlen == ops.ooblen ? 0 : -EIO;
+++}
+++
+++static int airoha_mark_pool_bad(int block)
+++{
+++	u8 fdm[2] = { 0xff, 0x00 };
+++	struct mtd_oob_ops ops = {
+++		.mode	 = MTD_OPS_RAW,
+++		.ooboffs = 0,
+++		.ooblen	 = sizeof(fdm),
+++		.oobbuf	 = fdm,
+++	};
+++	int ret;
+++	ret = ctx.orig_write_oob(ctx.mtd, block_addr(block), &ops);
+++	if (ret)
+++		return ret;
+++	return ops.oobretlen == ops.ooblen ? 0 : -EIO;
+++}
+++
+++/* Compatibility shim: code paths that don't care about which marker is
+++ * cleared use this -- e.g. erase-failure markbad in the persist path.
+++ * Pool blocks get the GENERATE_LATER marker so subsequent ATF pool_size
+++ * calculations stay stable; system blocks get the standard raw marker.
+++ */
+++static int airoha_markbad(int block)
+++{
+++	if (block >= (int)ctx.system_blks)
+++		return airoha_mark_pool_bad(block);
+++	return airoha_mark_raw_bad(block);
+++}
+++
+++static int airoha_erase(int block)
+++{
+++	struct erase_info instr = {
+++		.addr	= block_addr(block),
+++		.len	= ctx.blk_size,
+++	};
+++
+++	return ctx.orig_erase(ctx.mtd, &instr);
+++}
+++
+++static int airoha_read_data(int block, void *buf, size_t len)
+++{
+++	struct mtd_oob_ops ops = {
+++		.mode	= MTD_OPS_PLACE_OOB,
+++		.ooboffs = ctx.oob_offset,
+++		.ooblen	= 0,
+++		.oobbuf	= NULL,
+++		.datbuf	= buf,
+++		.len	= len,
+++	};
+++
+++	int ret = ctx.orig_read_oob(ctx.mtd, block_addr(block), &ops);
+++
+++	if (ret < 0 && !mtd_is_bitflip(ret))
+++		return ret;
+++	return ops.retlen == len ? 0 : -EIO;
+++}
+++
+++static int airoha_write_data(int block, const void *buf, size_t len)
+++{
+++	struct mtd_oob_ops ops = {
+++		.mode	= MTD_OPS_PLACE_OOB,
+++		.ooboffs = ctx.oob_offset,
+++		.ooblen	= 0,
+++		.oobbuf	= NULL,
+++		.datbuf	= ctx.data_buf,
+++		.len	= ctx.pg_size,
+++	};
+++	int ret;
+++
+++	memset(ctx.data_buf, 0xff, ctx.pg_size);
+++	memcpy(ctx.data_buf, buf, min_t(size_t, len, ctx.pg_size));
+++
+++	ret = ctx.orig_write_oob(ctx.mtd, block_addr(block), &ops);
+++	if (ret)
+++		return ret;
+++	return ops.retlen == ops.len ? 0 : -EIO;
+++}
+++
+++static int airoha_read_oob_idx(int block, u16 *bad_idx)
+++{
+++	u8 fdm[AIROHA_OOB_BADIDX_OFFSET + AIROHA_OOB_BADIDX_SIZE];
+++	struct mtd_oob_ops ops = {
+++		.mode	= MTD_OPS_RAW,
+++		.ooboffs = ctx.oob_offset,
+++		.ooblen	= sizeof(fdm),
+++		.oobbuf	= fdm,
+++	};
+++	int ret;
+++
+++	ret = ctx.orig_read_oob(ctx.mtd, block_addr(block), &ops);
+++	if (ret < 0 && !mtd_is_bitflip(ret))
+++		return ret;
+++
+++	if (ops.oobretlen != sizeof(fdm))
+++		return -EIO;
+++	*bad_idx = (u16)fdm[AIROHA_OOB_BADIDX_OFFSET] |
+++		   ((u16)fdm[AIROHA_OOB_BADIDX_OFFSET + 1] << 8);
+++	return 0;
+++}
+++
+++/* Preserve only writable user bytes. The controller generates ECC for the
+++ * destination, and the physical bad markers never travel with logical data.
+++ */
+++static int airoha_prepare_copy_oob(u8 *oob, bool first)
+++{
+++	struct mtd_oob_region region;
+++	u32 tag = ctx.oob_offset + AIROHA_OOB_BADIDX_OFFSET;
+++	u32 end = 0;
+++	int section, ret;
+++	bool tag_is_free = false;
+++
+++	for (section = 0; ; section++) {
+++		ret = mtd_ooblayout_free(ctx.mtd, section, &region);
+++		if (ret == -ERANGE)
+++			break;
+++		if (ret)
+++			return ret;
+++		if (region.offset < end || region.offset > ctx.mtd->oobsize ||
+++		    region.length > ctx.mtd->oobsize - region.offset)
+++			return -EINVAL;
+++		memset(oob + end, 0xff, region.offset - end);
+++		end = region.offset + region.length;
+++		if (tag >= region.offset && tag + AIROHA_OOB_BADIDX_SIZE <= end)
+++			tag_is_free = true;
+++	}
+++	memset(oob + end, 0xff, ctx.mtd->oobsize - end);
+++	if (ctx.mtd->oobsize < 2)
+++		return -EINVAL;
+++	oob[0] = 0xff;
+++	oob[1] = 0xff;
+++
+++	if (first && !tag_is_free)
+++		return -EINVAL;
+++	return 0;
+++}
+++
+++static int airoha_write_oob_idx(int block, u16 bad_idx)
+++{
+++	u8 tag[AIROHA_OOB_BADIDX_SIZE] = { bad_idx & 0xff, bad_idx >> 8 };
+++	struct mtd_oob_ops ops = {
+++		.mode = MTD_OPS_RAW,
+++		.ooboffs = ctx.oob_offset + AIROHA_OOB_BADIDX_OFFSET,
+++		.ooblen = sizeof(tag),
+++		.oobbuf = tag,
+++	};
+++	int ret;
+++
+++	ret = airoha_prepare_copy_oob(ctx.data_buf + ctx.pg_size, true);
+++	if (ret)
+++		return ret;
+++	ret = ctx.orig_write_oob(ctx.mtd, block_addr(block), &ops);
+++	if (ret)
+++		return ret;
+++	return ops.oobretlen == ops.ooblen ? 0 : -EIO;
+++}
+++
+++struct airoha_write_update {
+++	const u8 *data;
+++	u32 offset;
+++	size_t len;
+++};
+++
+++static int airoha_copy_block(int dest, int src, loff_t max_offset, u16 index,
+++			     const struct airoha_write_update *update)
+++{
+++	loff_t src_addr = block_addr(src);
+++	loff_t dest_addr = block_addr(dest);
+++	u32 tag = ctx.oob_offset + AIROHA_OOB_BADIDX_OFFSET;
+++	u8 *oob = ctx.data_buf + ctx.pg_size;
+++	loff_t offset;
+++	int ret;
+++
+++	/* Program page zero's data and index together. NAND requires pages
+++	 * within a block to be programmed in ascending address order.
+++	 */
+++	for (offset = 0; offset < max_offset; offset += ctx.pg_size) {
+++		struct mtd_oob_ops ops = {
+++			.mode = MTD_OPS_PLACE_OOB,
+++			.datbuf = ctx.data_buf,
+++			.len = ctx.pg_size,
+++			.oobbuf = oob,
+++			.ooblen = ctx.mtd->oobsize,
+++		};
+++
+++		ret = ctx.orig_read_oob(ctx.mtd, src_addr + offset, &ops);
+++		if (ret < 0 && !mtd_is_bitflip(ret))
+++			return ret;
+++		if (ops.retlen != ops.len || ops.oobretlen != ops.ooblen)
+++			return -EIO;
+++		ret = airoha_prepare_copy_oob(oob, !offset);
+++		if (ret)
+++			return ret;
+++		if (update && offset >= update->offset &&
+++		    offset - update->offset < update->len)
+++			memcpy(ctx.data_buf, update->data + (offset - update->offset),
+++			       ctx.pg_size);
+++
+++		if (!offset) {
+++			if (src < ctx.system_blks &&
+++			    (oob[tag] != 0xff || oob[tag + 1] != 0xff))
+++				return -EOPNOTSUPP;
+++			oob[tag] = 0xff;
+++			oob[tag + 1] = 0xff;
+++		}
+++		/* Keep erased pages available for later sequential writes. */
+++		if (!memchr_inv(ctx.data_buf, 0xff, ctx.pg_size) &&
+++		    !memchr_inv(oob, 0xff, ops.ooblen)) {
+++			if (!offset) {
+++				ret = airoha_write_oob_idx(dest, index);
+++				if (ret)
+++					return ret;
+++			}
+++			continue;
+++		}
+++		if (!offset) {
+++			oob[tag] = index & 0xff;
+++			oob[tag + 1] = index >> 8;
+++		}
+++
+++		ops.retlen = 0;
+++		ops.oobretlen = 0;
+++		ret = ctx.orig_write_oob(ctx.mtd, dest_addr + offset, &ops);
+++		if (ret)
+++			return ret;
+++		if (ops.retlen != ops.len || ops.oobretlen != ops.ooblen)
+++			return -EIO;
+++	}
+++	return 0;
+++}
+++
+++/* -------- Checksum helpers --------
+++ *
+++ * Byte ranges and integer widths must match the on-flash layout
+++ * produced by the boot ROM. The BMT checksum is a u8 sum over the
+++ * first pool_size * sizeof(bmt_entry) bytes of the entries table
+++ * (NOT the full table); the BBT checksum is a u16 sum over the
+++ * entire badblock_table, stored zero-extended into a u32 field.
+++ */
+++static u8 bmt_calc_checksum(const struct airoha_bmt_table *bmt)
+++{
+++	const u8 *p = (const u8 *)bmt->entries;
+++	u8 sum = bmt->header.version + bmt->header.mapped_count;
+++	int i, n = (int)(ctx.pool_blks * sizeof(struct airoha_bmt_entry));
+++
+++	for (i = 0; i < n; i++)
+++		sum += p[i];
+++
+++	return sum;
+++}
+++
+++static u32 bbt_calc_checksum(const struct airoha_bbt_table *bbt)
+++{
+++	const u8 *p = (const u8 *)bbt->entries;
+++	u16 sum = bbt->header.version + bbt->header.badblock_count;
+++	int i;
+++
+++	for (i = 0; i < (int)sizeof(bbt->entries); i++)
+++		sum += p[i];
+++
+++	return (u32)sum;
+++}
+++
+++/* -------- Table introspection -------- */
+++static int bmt_find_by_bad(int phys)
+++{
+++	int i;
+++
+++	for (i = 0; i < ctx.bmt->header.mapped_count; i++) {
+++		if (le16_to_cpu(ctx.bmt->entries[i].bad_index) == (u16)phys)
+++			return i;
+++	}
+++	return -1;
+++}
+++
+++static int bmt_find_by_mapped(int phys)
+++{
+++	int i;
+++
+++	for (i = 0; i < ctx.bmt->header.mapped_count; i++) {
+++		if (le16_to_cpu(ctx.bmt->entries[i].mapped_index) == (u16)phys)
+++			return i;
+++	}
+++	return -1;
+++}
+++
+++static bool bbt_contains(int phys)
+++{
+++	int i;
+++
+++	for (i = 0; i < ctx.bbt->header.badblock_count; i++) {
+++		if (le16_to_cpu(ctx.bbt->entries[i]) == (u16)phys)
+++			return true;
+++	}
+++	return false;
+++}
+++
+++/* -------- Pool-block search -------- */
+++static int find_available_pool_block(bool from_end)
+++{
+++	int start = from_end ? (int)ctx.total_blks - 1 : (int)ctx.system_blks;
+++	int dir = from_end ? -1 : 1;
+++	int i;
+++
+++	for (i = 0; i < (int)ctx.pool_blks; i++) {
+++		int block = start + dir * i;
+++
+++		if (block == ctx.bmt_block || block == ctx.bbt_block ||
+++		    block == ctx.reserved_block)
+++			continue;
+++		if (airoha_isbad_any(block))
+++			continue;
+++		if (bmt_find_by_mapped(block) >= 0)
+++			continue;
+++		if (airoha_erase(block)) {
+++			airoha_markbad(block);
+++			continue;
+++		}
+++		return block;
+++	}
+++	return -1;
+++}
+++
+++/* -------- Persisting tables -------- */
+++static bool bmt_entries_valid(void)
+++{
+++	int i;
+++
+++	for (i = 0; i < ctx.bmt->header.mapped_count; i++) {
+++		u16 b = le16_to_cpu(ctx.bmt->entries[i].bad_index);
+++		u16 m = le16_to_cpu(ctx.bmt->entries[i].mapped_index);
+++
+++		if (b >= ctx.total_blks || m >= ctx.total_blks ||
+++		    m < ctx.system_blks)
+++			return false;
+++	}
+++	return true;
+++}
+++
+++static bool bbt_entries_valid(void)
+++{
+++	int i;
+++
+++	for (i = 0; i < ctx.bbt->header.badblock_count; i++) {
+++		if (le16_to_cpu(ctx.bbt->entries[i]) >= ctx.system_blks)
+++			return false;
+++	}
+++	return true;
+++}
+++
+++/* Treat a read error as an uncertain result. A later readable snapshot can
+++ * still be used, but reconstruction requires a complete negative scan.
+++ */
+++static int airoha_read_table(int block, void *table, size_t len,
+++			     const char *signature, size_t sig_len)
+++{
+++	u16 index;
+++	int ret;
+++
+++	ret = airoha_bad_markers(block);
+++	if (ret)
+++		return ret > 0 ? -ENOENT : ret;
+++	ret = airoha_read_oob_idx(block, &index);
+++	if (ret)
+++		return ret;
+++	if (index != 0xffff)
+++		return -ENOENT;
+++	ret = airoha_read_data(block, table, len);
+++	if (ret)
+++		return ret;
+++	return memcmp(table, signature, sig_len) ? -ENOENT : 0;
+++}
+++
+++static int load_bmt(void)
+++{
+++	int block, ret, error = -ENOENT;
+++
+++	for (block = (int)ctx.total_blks - 1;
+++	     block >= (int)ctx.system_blks; block--) {
+++		ret = airoha_read_table(block, ctx.bmt, sizeof(*ctx.bmt),
+++					AIROHA_BMT_SIG, AIROHA_BMT_SIG_LEN);
+++		if (ret) {
+++			if (ret != -ENOENT)
+++				error = ret;
+++			continue;
+++		}
+++		if (ctx.bmt->header.checksum != bmt_calc_checksum(ctx.bmt))
+++			continue;
+++		if (ctx.bmt->header.mapped_count > AIROHA_MAX_BMT_ENTRIES)
+++			continue;
+++		if (!bmt_entries_valid())
+++			continue;
+++
+++		ctx.bmt_block = block;
+++		printf("airoha-bmt: BMT v%u found at block %d (%u entries)\n",
+++		       ctx.bmt->header.version, block,
+++		       ctx.bmt->header.mapped_count);
+++		return 0;
+++	}
+++
+++	memset(ctx.bmt, 0, sizeof(*ctx.bmt));
+++	return error;
+++}
+++
+++static int load_bbt(void)
+++{
+++	int block, ret, error = -ENOENT;
+++
+++	for (block = (int)ctx.system_blks; block < (int)ctx.total_blks;
+++	     block++) {
+++		if (block == ctx.bmt_block || bmt_find_by_mapped(block) >= 0)
+++			continue;
+++		ret = airoha_read_table(block, ctx.bbt, sizeof(*ctx.bbt),
+++					AIROHA_BBT_SIG, AIROHA_BBT_SIG_LEN);
+++		if (ret) {
+++			if (ret != -ENOENT)
+++				error = ret;
+++			continue;
+++		}
+++		if (le32_to_cpu(ctx.bbt->header.checksum) != bbt_calc_checksum(ctx.bbt))
+++			continue;
+++		if (ctx.bbt->header.badblock_count > AIROHA_MAX_BBT_ENTRIES)
+++			continue;
+++		if (!bbt_entries_valid())
+++			continue;
+++
+++		ctx.bbt_block = block;
+++		printf("airoha-bmt: BBT v%u found at block %d (%u bad blocks)\n",
+++		       ctx.bbt->header.version, block,
+++		       ctx.bbt->header.badblock_count);
+++		return 0;
+++	}
+++
+++	memset(ctx.bbt, 0, sizeof(*ctx.bbt));
+++	return error;
+++}
+++
+++/* Preserve the stock format and its scan order. A spare is verified before
+++ * retiring the current table. Power loss can leave two complete copies; remove
+++ * those stale copies before a later commit can make them authoritative again.
+++ */
+++static int airoha_erase_metadata(int block)
+++{
+++	u8 *check = ctx.data_buf;
+++	int i, ret;
+++
+++	ret = airoha_erase(block);
+++	if (ret)
+++		return ret;
+++	ret = airoha_read_data(block, check, sizeof(struct airoha_bmt_table));
+++	if (ret)
+++		return ret;
+++	for (i = 0; i < sizeof(struct airoha_bmt_table); i++)
+++		if (check[i] != 0xff)
+++			return -EIO;
+++	return 0;
+++}
+++
+++static void airoha_metadata_ambiguous(void)
+++{
+++	/* Returning could let a retry overwrite data selected after reboot. */
+++	hang();
+++}
+++
+++static int airoha_clear_stale_metadata(const void *table, size_t sig_len)
+++{
+++	u8 signature[AIROHA_BBT_SIG_LEN];
+++	int block, ret;
+++	u16 index;
+++
+++	for (block = ctx.system_blks; block < ctx.total_blks; block++) {
+++		if (block == ctx.bmt_block || block == ctx.bbt_block ||
+++		    block == ctx.reserved_block || bmt_find_by_mapped(block) >= 0)
+++			continue;
+++		ret = airoha_bad_markers(block);
+++		if (ret < 0)
+++			return ret;
+++		if (ret)
+++			continue;
+++		ret = airoha_read_oob_idx(block, &index);
+++		if (ret)
+++			return ret;
+++		/* A remapped data page can contain any signature. */
+++		if (index != 0xffff)
+++			continue;
+++		ret = airoha_read_data(block, signature, sig_len);
+++		if (ret)
+++			return ret;
+++		if (memcmp(signature, table, sig_len))
+++			continue;
+++		ret = airoha_erase_metadata(block);
+++		if (ret)
+++			return ret;
+++	}
+++	return 0;
+++}
+++
+++static int airoha_commit_table(const void *table, size_t len, size_t sig_len,
+++			       int *current_block, bool from_end)
+++{
+++	u8 *check = ctx.data_buf;
+++	int block, ret;
+++	u16 index;
+++
+++	ret = airoha_clear_stale_metadata(table, sig_len);
+++	if (ret)
+++		return ret;
+++	block = find_available_pool_block(from_end);
+++	if (block < 0)
+++		return -ENOSPC;
+++	ret = airoha_write_data(block, table, len);
+++	if (!ret)
+++		ret = airoha_read_data(block, check, len);
+++	if (!ret && memcmp(table, check, len))
+++		ret = -EIO;
+++	/* The boot scan must also accept the candidate's OOB markers. */
+++	if (!ret) {
+++		ret = airoha_bad_markers(block);
+++		if (ret > 0)
+++			ret = -EIO;
+++	}
+++	if (!ret) {
+++		ret = airoha_read_oob_idx(block, &index);
+++		if (!ret && index != 0xffff)
+++			ret = -EIO;
+++	}
+++	if (ret) {
+++		/* Even a failed program may have left a valid, preferred table. */
+++		if (airoha_erase_metadata(block))
+++			airoha_metadata_ambiguous();
+++		return ret;
+++	}
+++	/* Both snapshots are durable here. Do not roll back after beginning
+++	 * retirement: the old erase may have succeeded despite an error.
+++	 */
+++	if (*current_block >= 0 && airoha_erase_metadata(*current_block))
+++		airoha_metadata_ambiguous();
+++	*current_block = block;
+++	return 0;
+++}
+++
+++static int airoha_save_bmt(void)
+++{
+++	memcpy(ctx.bmt->header.signature, AIROHA_BMT_SIG, AIROHA_BMT_SIG_LEN);
+++	ctx.bmt->header.version = AIROHA_BMT_VERSION;
+++	ctx.bmt->header.checksum = bmt_calc_checksum(ctx.bmt);
+++	return airoha_commit_table(ctx.bmt, sizeof(*ctx.bmt), AIROHA_BMT_SIG_LEN,
+++				   &ctx.bmt_block, true);
+++}
+++
+++static int airoha_save_bbt(void)
+++{
+++	memcpy(ctx.bbt->header.signature, AIROHA_BBT_SIG, AIROHA_BBT_SIG_LEN);
+++	ctx.bbt->header.version = AIROHA_BBT_VERSION;
+++	ctx.bbt->header.checksum = cpu_to_le32(bbt_calc_checksum(ctx.bbt));
+++	return airoha_commit_table(ctx.bbt, sizeof(*ctx.bbt), AIROHA_BBT_SIG_LEN,
+++				   &ctx.bbt_block, false);
+++}
+++
+++/* -------- Reconstruction --------
+++ *
+++ * reconstruct_bbt() mirrors the ATF preloader's scan_badblock_raw():
+++ * we only catalogue system blocks whose oob[0] is cleared (factory
+++ * bad) AND that are not already tracked by the BMT.  Counting
+++ * BMT-mapped runtime bad blocks here would double-shrink the visible
+++ * MTD and shift partition offsets out from under user-space, so the
+++ * BBT must contain factory-bad blocks only. Attach loads the committed
+++ * BMT before calling reconstruct_bbt().
+++ */
+++static int reconstruct_bbt(void)
+++{
+++	int i, ret, count = 0;
+++
+++	memset(ctx.bbt, 0, sizeof(*ctx.bbt));
+++	for (i = 0; i < (int)ctx.system_blks &&
+++	     count < AIROHA_MAX_BBT_ENTRIES; i++) {
+++		if (bmt_find_by_bad(i) >= 0)
+++			continue;
+++		ret = airoha_isbad_raw(i);
+++		if (ret < 0)
+++			return ret;
+++		if (!ret)
+++			continue;
+++		ctx.bbt->entries[count++] = cpu_to_le16((u16)i);
+++	}
+++	ctx.bbt->header.badblock_count = count;
+++	printf("airoha-bmt: rebuilt BBT, %d raw bad blocks\n", count);
+++	return 0;
+++}
+++
+++static int airoha_init_empty_bmt(void)
+++{
+++	int block, ret;
+++
+++	for (block = (int)ctx.total_blks - 1;
+++	     block >= (int)ctx.system_blks; block--) {
+++		u16 index;
+++
+++		ret = airoha_bad_markers(block);
+++		if (ret < 0)
+++			return ret;
+++		if (ret)
+++			continue;
+++		ret = airoha_read_oob_idx(block, &index);
+++		if (ret)
+++			return ret;
+++		/* An index can belong to an interrupted copy. A verified
+++		 * on-flash table is required to distinguish committed maps.
+++		 */
+++		if (index < ctx.system_blks)
+++			return -EINVAL;
+++	}
+++	memset(ctx.bmt, 0, sizeof(*ctx.bmt));
+++	return 0;
+++}
+++
+++/* -------- pBbt build -------- */
+++static void build_pbbt(void)
+++{
+++	int i, k = 0;
+++
+++	for (i = 0; i < (int)ctx.system_blks; i++) {
+++		if (bbt_contains(i))
+++			continue;
+++		ctx.pbbt[k++] = (u16)i;
+++	}
+++	ctx.logic_blks = k;
+++}
+++
+++/* -------- Translation -------- */
+++static int translate_via_bbt(int logical)
+++{
+++	if (logical < 0 || logical >= (int)ctx.logic_blks)
+++		return logical;
+++	return ctx.pbbt[logical];
+++}
+++
+++static int translate_via_bmt(int phys)
+++{
+++	int idx = bmt_find_by_bad(phys);
+++
+++	return idx < 0 ? phys :
+++		le16_to_cpu(ctx.bmt->entries[idx].mapped_index);
+++}
+++
+++static int airoha_get_mapping_block(int block)
+++{
+++	if (block < 0 || block >= (int)ctx.logic_blks)
+++		return block;
+++	return translate_via_bmt(translate_via_bbt(block));
+++}
+++
+++/* -------- Runtime block remapping -------- */
+++static bool airoha_replace_block(u16 mapped_block, int copy_len, bool retire_bad,
+++				 const struct airoha_write_update *update)
+++{
+++	struct airoha_bmt_header saved_header = ctx.bmt->header;
+++	struct airoha_bmt_entry saved;
+++	int new_block, idx, ret;
+++	u16 orig_bad, index;
+++	bool existing;
+++
+++	idx = bmt_find_by_mapped(mapped_block);
+++	existing = idx >= 0;
+++	if (existing) {
+++		orig_bad = le16_to_cpu(ctx.bmt->entries[idx].bad_index);
+++	} else {
+++		idx = ctx.bmt->header.mapped_count;
+++		if (idx >= AIROHA_MAX_BMT_ENTRIES) {
+++			printf("airoha-bmt: BMT full\n");
+++			return false;
+++		}
+++		orig_bad = mapped_block;
+++	}
+++
+++	new_block = find_available_pool_block(false);
+++	if (new_block < 0) {
+++		printf("airoha-bmt: no spare blocks\n");
+++		return false;
+++	}
+++
+++	if (copy_len > 0)
+++		ret = airoha_copy_block(new_block, mapped_block, copy_len, orig_bad, update);
+++	else
+++		ret = airoha_write_oob_idx(new_block, orig_bad);
+++	if (ret)
+++		goto discard;
+++	ret = airoha_read_oob_idx(new_block, &index);
+++	if (ret || index != orig_bad)
+++		goto discard;
+++
+++	saved = ctx.bmt->entries[idx];
+++	if (existing) {
+++		/* The durable table can still name the old replacement. */
+++		ctx.reserved_block = mapped_block;
+++	} else {
+++		ctx.bmt->header.mapped_count++;
+++		ctx.bmt->entries[idx].bad_index = cpu_to_le16(orig_bad);
+++	}
+++	ctx.bmt->entries[idx].mapped_index = cpu_to_le16(new_block);
+++	ret = airoha_save_bmt();
+++	if (ret) {
+++		ctx.bmt->entries[idx] = saved;
+++		ctx.bmt->header = saved_header;
+++		ctx.reserved_block = -1;
+++		goto discard;
+++	}
+++
+++	/* The durable table stays authoritative if marking the old block fails. */
+++	if (retire_bad && airoha_markbad(mapped_block))
+++		printf("airoha-bmt: cannot mark retired block %u bad\n", mapped_block);
+++	ctx.reserved_block = -1;
+++
+++	printf("airoha-bmt: remapped block %u -> %d\n", mapped_block, new_block);
+++	return true;
+++
+++discard:
+++	/* Its early index is provisional while the old BMT is authoritative. */
+++	if (airoha_erase(new_block))
+++		airoha_mark_pool_bad(new_block);
+++	printf("airoha-bmt: replacement was not committed\n");
+++	return false;
+++}
+++
+++static bool airoha_remap_block(u16 mapped_block, int copy_len, bool retire_bad)
+++{
+++	return airoha_replace_block(mapped_block, copy_len, retire_bad, NULL);
+++}
+++
+++/* -------- MTD hooks -------- */
+++
+++static bool airoha_oob_in_block(struct mtd_info *mtd, u32 offset,
+++				const struct mtd_oob_ops *ops)
+++{
+++	u32 pages = (ctx.blk_size - offset + ctx.pg_size - 1) >> ctx.pg_shift;
+++	u32 oob_per_page = ops->mode == MTD_OPS_AUTO_OOB ?
+++			   mtd->oobavail : mtd->oobsize;
+++
+++	return !ops->ooblen || (ops->ooboffs < oob_per_page &&
+++			       ops->ooblen <= pages * oob_per_page - ops->ooboffs);
+++}
+++
+++static int airoha_bmt_read(struct mtd_info *mtd, loff_t from,
+++			   struct mtd_oob_ops *ops)
+++{
+++	struct mtd_oob_ops cur_ops = *ops;
+++	int retry_count = 0;
+++	int max_bitflips = 0;
+++	bool soft_error = false;
+++	loff_t cur_from;
+++
+++	ops->retlen = 0;
+++	ops->oobretlen = 0;
+++
+++	while (ops->retlen < ops->len || ops->oobretlen < ops->ooblen) {
+++		int cur_ret;
+++		u32 offset = from & (ctx.blk_size - 1);
+++		u32 block = from >> ctx.blk_shift;
+++		int cur_block;
+++
+++		cur_block = airoha_get_mapping_block(block);
+++		if (cur_block < 0)
+++			return -EIO;
+++
+++		cur_from = ((loff_t)cur_block << ctx.blk_shift) + offset;
+++		cur_ops.oobretlen = 0;
+++		cur_ops.retlen = 0;
+++		cur_ops.len = min_t(u32, mtd->erasesize - offset,
+++				    ops->len - ops->retlen);
+++		if (!airoha_oob_in_block(mtd, offset, &cur_ops))
+++			return -EOPNOTSUPP;
+++		cur_ret = ctx.orig_read_oob(mtd, cur_from, &cur_ops);
+++		if (cur_ret < 0 && !mtd_is_bitflip(cur_ret)) {
+++			if (retry_count < 10 &&
+++			    airoha_remap_block(cur_block, mtd->erasesize, true)) {
+++				retry_count++;
+++				continue;
+++			}
+++			return cur_ret;
+++		}
+++		if (cur_ops.retlen != cur_ops.len || cur_ops.oobretlen != cur_ops.ooblen)
+++			return -EIO;
+++		if (mtd_is_bitflip(cur_ret))
+++			soft_error = true;
+++		else
+++			max_bitflips = max_t(int, max_bitflips, cur_ret);
+++
+++		if (mtd->bitflip_threshold &&
+++		    cur_ret >= mtd->bitflip_threshold)
+++			airoha_remap_block(cur_block, mtd->erasesize, true);
+++
+++		ops->retlen += cur_ops.retlen;
+++		ops->oobretlen += cur_ops.oobretlen;
+++
+++		cur_ops.ooboffs = 0;
+++		cur_ops.datbuf += cur_ops.retlen;
+++		cur_ops.oobbuf += cur_ops.oobretlen;
+++		cur_ops.ooblen -= cur_ops.oobretlen;
+++
+++		if (!cur_ops.len)
+++			cur_ops.len = mtd->erasesize - offset;
+++
+++		from += cur_ops.len;
+++		retry_count = 0;
+++	}
+++
+++	return soft_error ? -EUCLEAN : max_bitflips;
+++}
+++
+++static int airoha_bmt_write(struct mtd_info *mtd, loff_t to,
+++			    struct mtd_oob_ops *ops)
+++{
+++	struct mtd_oob_ops cur_ops = *ops;
+++	loff_t cur_to;
+++	int ret;
+++
+++	ops->retlen = 0;
+++	ops->oobretlen = 0;
+++
+++	while (ops->retlen < ops->len || ops->oobretlen < ops->ooblen) {
+++		u32 offset = to & (ctx.blk_size - 1);
+++		u32 block = to >> ctx.blk_shift;
+++		int cur_block, entry;
+++
+++		cur_block = airoha_get_mapping_block(block);
+++		if (cur_block < 0)
+++			return -EIO;
+++
+++		cur_to = ((loff_t)cur_block << ctx.blk_shift) + offset;
+++		cur_ops.oobretlen = 0;
+++		cur_ops.retlen = 0;
+++		cur_ops.len = min_t(u32, ctx.blk_size - offset,
+++				    ops->len - ops->retlen);
+++		if (!airoha_oob_in_block(mtd, offset, &cur_ops))
+++			return -EOPNOTSUPP;
+++		entry = bmt_find_by_mapped(cur_block);
+++		if (entry >= 0) {
+++			u16 index;
+++
+++			/* Legacy in-place erase could leave a mapped block without
+++			 * its tag. Require an erase before writing data to it.
+++			 */
+++			ret = airoha_read_oob_idx(cur_block, &index);
+++			if (ret)
+++				return ret;
+++			if (index != le16_to_cpu(ctx.bmt->entries[entry].bad_index))
+++				return -EIO;
+++			if (offset < ctx.pg_size && cur_ops.ooblen)
+++				return -EOPNOTSUPP;
+++		}
+++
+++		ret = ctx.orig_write_oob(mtd, cur_to, &cur_ops);
+++		if (!ret && (cur_ops.retlen != cur_ops.len ||
+++			     cur_ops.oobretlen != cur_ops.ooblen))
+++			ret = -EIO;
+++		if (ret) {
+++			const struct airoha_write_update update = {
+++				.data = cur_ops.datbuf,
+++				.offset = offset,
+++				.len = cur_ops.len,
+++			};
+++
+++			/* Stage both the requested pages and readable existing
+++			 * content, then publish the whole replacement together.
+++			 */
+++			if (cur_ops.mode == MTD_OPS_RAW || cur_ops.ooblen || !cur_ops.len ||
+++			    ((offset | cur_ops.len) & (ctx.pg_size - 1)) ||
+++			    !airoha_replace_block(cur_block, ctx.blk_size, true, &update)) {
+++				ops->retlen += cur_ops.retlen;
+++				ops->oobretlen += cur_ops.oobretlen;
+++				return ret;
+++			}
+++			cur_ops.retlen = cur_ops.len;
+++		}
+++
+++		ops->retlen += cur_ops.retlen;
+++		ops->oobretlen += cur_ops.oobretlen;
+++
+++		cur_ops.ooboffs = 0;
+++		cur_ops.datbuf += cur_ops.retlen;
+++		cur_ops.oobbuf += cur_ops.oobretlen;
+++		cur_ops.ooblen -= cur_ops.oobretlen;
+++
+++		if (!cur_ops.len)
+++			cur_ops.len = mtd->erasesize - offset;
+++
+++		to += cur_ops.len;
+++	}
+++
+++	return 0;
+++}
+++
+++static int airoha_bmt_mtd_erase(struct mtd_info *mtd, struct erase_info *instr)
+++{
+++	struct erase_info mapped = {
+++		.len = ctx.blk_size,
+++	};
+++	u64 start_addr, end_addr;
+++	int ret = 0;
+++	u16 orig_block;
+++	int block;
+++
+++	start_addr = instr->addr & (~mtd->erasesize_mask);
+++	end_addr = instr->addr + instr->len;
+++
+++	while (start_addr < end_addr) {
+++		orig_block = start_addr >> ctx.blk_shift;
+++		block = airoha_get_mapping_block(orig_block);
+++		if (block < 0)
+++			return -EIO;
+++
+++		/* A mapped erase publishes a fresh tagged block. Erasing it
+++		 * in place would remove the tag before a restart could use it.
+++		 */
+++		if (bmt_find_by_mapped(block) >= 0) {
+++			ret = airoha_remap_block(block, 0, false) ? 0 : -EIO;
+++		} else {
+++			mapped.addr = (loff_t)block << ctx.blk_shift;
+++			ret = ctx.orig_erase(mtd, &mapped);
+++			if (ret && airoha_remap_block(block, 0, true))
+++				ret = 0;
+++		}
+++		if (ret) {
+++			instr->fail_addr = start_addr;
+++			break;
+++		}
+++		start_addr += mtd->erasesize;
+++	}
+++
+++	return ret;
+++}
+++
+++static int airoha_bmt_block_isbad(struct mtd_info *mtd, loff_t ofs)
+++{
+++	int retry_count = 0;
+++	u16 orig_block = ofs >> ctx.blk_shift;
+++	u16 block;
+++	int ret;
+++
+++retry:
+++	block = airoha_get_mapping_block(orig_block);
+++	ret = ctx.orig_block_isbad(mtd, (loff_t)block << ctx.blk_shift);
+++	if (ret) {
+++		if (retry_count < 10 && airoha_remap_block(block, ctx.blk_size, true)) {
+++			retry_count++;
+++			goto retry;
+++		}
+++	}
+++	return ret;
+++}
+++
+++static int airoha_bmt_block_markbad(struct mtd_info *mtd, loff_t ofs)
+++{
+++	u16 orig_block = ofs >> ctx.blk_shift;
+++	int block;
+++
+++	block = airoha_get_mapping_block(orig_block);
+++	if (block < 0)
+++		return -EIO;
+++
+++	/* Remapping persists the replacement and applies the area-specific
+++	 * marker. The generic marker would alter the pool-size calculation.
+++	 */
+++	return airoha_remap_block(block, ctx.blk_size, true) ? 0 : -EIO;
+++}
+++
+++/* -------- Pool size calculation --------
+++ *
+++ * Walk backwards from the last block of flash, counting GOOD blocks
+++ * (oob[0] only) until 8% of total_blks is reached, then return
+++ * total_blks - last_walked_block. Checking only oob[0] keeps the
+++ * answer stable across boots; consulting oob[1] would let runtime
+++ * GENERATE_LATER pool blocks drift pool_size and invalidate the BMT
+++ * checksum scope.
+++ */
+++static int airoha_calc_pool_size(u32 *pool_size)
+++{
+++	u32 need = (ctx.total_blks * AIROHA_DEFAULT_POOL_PCT) / 100;
+++	u32 valid = 0;
+++	int blk = (int)ctx.total_blks - 1;
+++	int ret;
+++
+++	if (need < 1)
+++		need = 1;
+++	for (; blk > 0; blk--) {
+++		ret = airoha_isbad_raw(blk);
+++		if (ret < 0)
+++			return ret;
+++		if (ret)
+++			continue;
+++		if (++valid == need)
+++			break;
+++	}
+++	*pool_size = ctx.total_blks - blk;
+++	return 0;
+++}
+++
+++/* -------- Public attach / detach API -------- */
+++/* Do not expose a translated device whose initial mapping cannot persist. */
+++static int airoha_create_tables(void)
+++{
+++	int ret;
+++
+++	if (ctx.bmt_block < 0) {
+++		ret = airoha_save_bmt();
+++		if (ret)
+++			return ret;
+++	}
+++	if (ctx.bbt_block < 0)
+++		return airoha_save_bbt();
+++	return 0;
+++}
+++
+++int airoha_bmt_attach(struct mtd_info *mtd)
+++{
+++	ofnode np;
+++	u32 pool_size = 0;
+++	u32 oob_offset = 0;
+++	size_t total_buf;
+++	int ret;
+++
+++	if (!mtd)
+++		return 0;
+++
+++	np = mtd_get_ofnode(mtd);
+++	if (!ofnode_valid(np))
+++		return 0;
+++	if (!ofnode_read_bool(np, "airoha,bmt"))
+++		return 0;
+++
+++	if (ctx.mtd) {
+++		printf("airoha-bmt: another device already attached\n");
+++		return -ENOSPC;
+++	}
+++
+++	memset(&ctx, 0, sizeof(ctx));
+++	ctx.mtd       = mtd;
+++	ctx.bmt_block = -1;
+++	ctx.bbt_block = -1;
+++	ctx.reserved_block = -1;
+++	ctx.blk_size  = mtd->erasesize;
+++	ctx.blk_shift = ffs(ctx.blk_size) - 1;
+++	ctx.pg_size   = mtd->writesize;
+++	ctx.pg_shift  = ffs(ctx.pg_size) - 1;
+++	ctx.total_blks = mtd->size >> ctx.blk_shift;
+++
+++	if (!ofnode_read_u32(np, "airoha,bmt-oob-offset", &oob_offset))
+++		ctx.oob_offset = oob_offset & 0xff;
+++
+++	/* Save the original (un-hooked) MTD ops *before* computing
+++	 * pool_size: airoha_calc_pool_size() reads OOB on every block via
+++	 * ctx.orig_read_oob, which must already be bound to the SPI-NAND
+++	 * core's spinand_mtd_read.  Hooking happens at the very end of
+++	 * airoha_bmt_attach().
+++	 */
+++	ctx.orig_read_oob	= mtd->_read_oob;
+++	ctx.orig_write_oob	= mtd->_write_oob;
+++	ctx.orig_erase		= mtd->_erase;
+++	ctx.orig_block_isbad	= mtd->_block_isbad;
+++	ctx.orig_block_markbad	= mtd->_block_markbad;
+++
+++	if (ofnode_read_u32(np, "airoha,bmt-pool-size", &pool_size) || !pool_size) {
+++		ret = airoha_calc_pool_size(&pool_size);
+++		if (ret)
+++			goto err_detach;
+++	}
+++	if (pool_size < 8)
+++		pool_size = 8;
+++	/* Hard cap at AIROHA_MAX_BMT_ENTRIES so the BMT checksum scope
+++	 * (pool_size * sizeof(entry)) stays inside the on-flash buffer
+++	 * the boot ROM expects.
+++	 */
+++	if (pool_size > AIROHA_MAX_BMT_ENTRIES)
+++		pool_size = AIROHA_MAX_BMT_ENTRIES;
+++	if (pool_size >= ctx.total_blks / 2)
+++		pool_size = ctx.total_blks / 8;
+++
+++	ctx.pool_blks   = pool_size;
+++	ctx.system_blks = ctx.total_blks - pool_size;
+++
+++	/* Allocate the BMT/BBT tables and pBbt index together, but keep
+++	 * data_buf in its own kzalloc() so it gets natural sizeof(void *)
+++	 * alignment. Embedding data_buf at e.g. `pbbt + system_blks`
+++	 * would land it on a 4-byte boundary (sizeof(airoha_bmt_table) =
+++	 * 532 is 4 mod 8) and force the spi-mem core to bounce-buffer
+++	 * every NAND access.
+++	 */
+++	total_buf = sizeof(*ctx.bmt) + sizeof(*ctx.bbt) +
+++		    ctx.system_blks * sizeof(u16);
+++	ctx.buf = kzalloc(total_buf, GFP_KERNEL);
+++	if (!ctx.buf) {
+++		ret = -ENOMEM;
+++		goto err_detach;
+++	}
+++	ctx.data_buf = kzalloc(ctx.pg_size + mtd->oobsize, GFP_KERNEL);
+++	if (!ctx.data_buf) {
+++		ret = -ENOMEM;
+++		goto err_detach;
+++	}
+++
+++	ctx.bmt  = (struct airoha_bmt_table *)ctx.buf;
+++	ctx.bbt  = (struct airoha_bbt_table *)
+++			((u8 *)ctx.buf + sizeof(*ctx.bmt));
+++	ctx.pbbt = (u16 *)((u8 *)ctx.buf + sizeof(*ctx.bmt) +
+++			   sizeof(*ctx.bbt));
+++
+++	/* Load BMT first so reconstruct_bbt() can exclude blocks already
+++	 * tracked by the BMT (matching ATF's is_badblock_raw() filter).
+++	 */
+++	ret = load_bmt();
+++	if (ret == -ENOENT)
+++		ret = airoha_init_empty_bmt();
+++	if (ret)
+++		goto err_detach;
+++	ret = load_bbt();
+++	if (ret == -ENOENT)
+++		ret = reconstruct_bbt();
+++	if (ret)
+++		goto err_detach;
+++
+++	build_pbbt();
+++	ret = airoha_create_tables();
+++	if (ret)
+++		goto err_detach;
+++
+++	mtd->size = (u64)ctx.logic_blks << ctx.blk_shift;
+++
+++	mtd->_read_oob		= airoha_bmt_read;
+++	mtd->_write_oob		= airoha_bmt_write;
+++	mtd->_erase		= airoha_bmt_mtd_erase;
+++	mtd->_block_isbad	= airoha_bmt_block_isbad;
+++	mtd->_block_markbad	= airoha_bmt_block_markbad;
+++
+++	printf("airoha-bmt: total=%u system=%u pool=%u logic=%u BBT@%d BMT@%d\n",
+++	       ctx.total_blks, ctx.system_blks, ctx.pool_blks, ctx.logic_blks,
+++	       ctx.bbt_block, ctx.bmt_block);
+++
+++	return 0;
+++
+++err_detach:
+++	printf("airoha-bmt: cannot attach (%d)\n", ret);
+++	airoha_bmt_detach(mtd);
+++	return ret;
+++}
+++
+++void airoha_bmt_detach(struct mtd_info *mtd)
+++{
+++	if (!mtd || ctx.mtd != mtd)
+++		return;
+++
+++	mtd->_read_oob		= ctx.orig_read_oob;
+++	mtd->_write_oob		= ctx.orig_write_oob;
+++	mtd->_erase		= ctx.orig_erase;
+++	mtd->_block_isbad	= ctx.orig_block_isbad;
+++	mtd->_block_markbad	= ctx.orig_block_markbad;
+++	mtd->size = (u64)ctx.total_blks << ctx.blk_shift;
+++
+++	kfree(ctx.data_buf);
+++	kfree(ctx.buf);
+++	memset(&ctx, 0, sizeof(ctx));
+++}
++--- a/drivers/mtd/nand/spi/core.c
+++++ b/drivers/mtd/nand/spi/core.c
++@@ -30,6 +30,7 @@
++ #include <dm/devres.h>
++ #include <linux/bitops.h>
++ #include <linux/bug.h>
+++#include <linux/mtd/airoha_bmt.h>
++ #include <linux/mtd/spinand.h>
++ #include <linux/printk.h>
++ #include <linux/delay.h>
++@@ -1138,6 +1139,9 @@ static int spinand_probe(struct udevice *dev)
++ #ifndef __UBOOT__
++ 	ret = mtd_device_register(mtd, NULL, 0);
++ #else
+++	ret = airoha_bmt_attach(mtd);
+++	if (ret)
+++		goto err_spinand_cleanup;
++ 	ret = add_mtd_device(mtd);
++ #endif
++ 	if (ret)
++@@ -1148,6 +1150,7 @@ static int spinand_probe(struct udevice *dev)
++ 	return 0;
++ 
++ err_spinand_cleanup:
+++	airoha_bmt_detach(mtd);
++ 	spinand_cleanup(spinand);
++ 
++ 	return ret;
++--- /dev/null
+++++ b/include/linux/mtd/airoha_bmt.h
++@@ -0,0 +1,21 @@
+++/* SPDX-License-Identifier: GPL-2.0 */
+++/*
+++ * Airoha NAND Bad Block Management Table - public API
+++ *
+++ * Copyright (c) 2026 Ray Liu <ray.xy.liu@gmail.com>
+++ */
+++
+++#ifndef __MTD_AIROHA_BMT_H__
+++#define __MTD_AIROHA_BMT_H__
+++
+++struct mtd_info;
+++
+++#if CONFIG_IS_ENABLED(MTD_NAND_AIROHA_BMT)
+++int airoha_bmt_attach(struct mtd_info *mtd);
+++void airoha_bmt_detach(struct mtd_info *mtd);
+++#else
+++static inline int airoha_bmt_attach(struct mtd_info *mtd) { return 0; }
+++static inline void airoha_bmt_detach(struct mtd_info *mtd) { }
+++#endif
+++
+++#endif /* __MTD_AIROHA_BMT_H__ */
++-- 
++2.43.0
++
+diff --git a/package/boot/uboot-airoha/patches/601-airoha-7563-evb-enable-bmt.patch b/package/boot/uboot-airoha/patches/601-airoha-7563-evb-enable-bmt.patch
+new file mode 100644
+index 0000000000000000000000000000000000000000..5386264fb5889298380d6f752a0be672729ce98f
+--- /dev/null
++++ b/package/boot/uboot-airoha/patches/601-airoha-7563-evb-enable-bmt.patch
+@@ -0,0 +1,49 @@
++From: Ray Liu <ray.xy.liu@gmail.com>
++Subject: [PATCH] arm: airoha: an7563-evb: enable Airoha BMT on the SPI-NAND node
++
++Turn the Airoha BMT plug-in introduced in
++600-mtd-spi-nand-add-airoha-bmt-support.patch on for the AN7563 EVB:
++
++  - Set CONFIG_MTD_NAND_AIROHA_BMT=y in configs/an7563_evb_defconfig
++    so airoha_bmt.o is built into the U-Boot binary.
++  - Add the `airoha,bmt;` boolean to &spi_nand in
++    arch/arm/dts/an7563-evb.dts so airoha_bmt_attach() recognises
++    the device during spinand_probe() and hooks the dual BBT/BMT
++    layer in.
++
++Without this opt-in pair the SPI-NAND device is exposed raw and the
++ATF / preloader-managed bad-block tables are ignored in U-Boot,
++causing visible-MTD size mismatch with the kernel and unmapped
++remap entries when erase / write triggers a bad block at runtime.
++Other Airoha boards (AN7581 / AN7583 / EN7523) keep AIROHA_BMT off
++until they explicitly opt in the same way.
++
++The Linux side enables the same property on
++target/linux/airoha/dts/an7563-evb.dts together with
++CONFIG_MTD_NAND_MTK_BMT=y in the AN7563 kernel target config so
++both stages walk the same on-flash layout.
++
++Signed-off-by: Ray Liu <ray.xy.liu@gmail.com>
++Signed-off-by: Iscle <albertiscle9@gmail.com>
++---
++--- a/configs/an7563_evb_defconfig
+++++ b/configs/an7563_evb_defconfig
++@@ -51,6 +51,7 @@ CONFIG_LED_GPIO=y
++ CONFIG_MTD=y
++ CONFIG_DM_MTD=y
++ CONFIG_MTD_SPI_NAND=y
+++CONFIG_MTD_NAND_AIROHA_BMT=y
++ CONFIG_AIROHA_ETH=y
++ CONFIG_DM_MDIO=y
++ CONFIG_CMD_MII=y
++--- a/arch/arm/dts/an7563-evb.dts
+++++ b/arch/arm/dts/an7563-evb.dts
++@@ -47,6 +47,8 @@
++ };
++ 
++ &spi_nand {
+++	airoha,bmt;
+++
++ 	partitions {
++ 		compatible = "fixed-partitions";
++ 		#address-cells = <1>;
+diff --git a/package/boot/uboot-airoha/patches/610-airoha-an7563-add-Xiaomi-BE5000-board.patch b/package/boot/uboot-airoha/patches/610-airoha-an7563-add-Xiaomi-BE5000-board.patch
+new file mode 100644
+index 0000000000000000000000000000000000000000..2f2648888d8fe5931d4bd752c228790918d0d6ee
+--- /dev/null
++++ b/package/boot/uboot-airoha/patches/610-airoha-an7563-add-Xiaomi-BE5000-board.patch
+@@ -0,0 +1,184 @@
++From: Ray Liu <ray.xy.liu@gmail.com>
++Subject: [PATCH] arm: airoha: add Xiaomi BE5000 board for AN7563
++
++Add the Xiaomi BE5000 board files for the AN7563 target.  The board
++uses the AN7563 legacy single-FIP boot flow, raw SPI-NAND layout and
++BMT-aware flash handling, with a dedicated device tree and defconfig
++for its board identity.
++
++Signed-off-by: Ray Liu <ray.xy.liu@gmail.com>
++Signed-off-by: Iscle <albertiscle9@gmail.com>
++---
++diff --git a/arch/arm/dts/an7563-xiaomi-be5000.dts b/arch/arm/dts/an7563-xiaomi-be5000.dts
++new file mode 100644
++index 0000000..1111111
++--- /dev/null
+++++ b/arch/arm/dts/an7563-xiaomi-be5000.dts
++@@ -0,0 +1,83 @@
+++// SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+++/dts-v1/;
+++
+++/* Bootloader installs ATF here (BL31 resident region, ~256 KiB). */
+++/memreserve/ 0x80000000 0x88000;
+++
+++#include "an7563.dtsi"
+++
+++/ {
+++	model = "Xiaomi BE5000";
+++	compatible = "xiaomi,be5000", "airoha,an7563", "airoha,en7581";
+++
+++	aliases {
+++		serial0 = &uart1;
+++	};
+++
+++	chosen {
+++		bootargs = "console=ttyS0,115200 earlycon";
+++		stdout-path = "serial0:115200n8";
+++	};
+++
+++	memory@80000000 {
+++		device_type = "memory";
+++		reg = <0x80000000 0x20000000>;
+++	};
+++};
+++
+++&gpio0 {
+++	status = "okay";
+++};
+++
+++&gpio1 {
+++	status = "okay";
+++};
+++
+++&pcie0 {
+++	status = "okay";
+++};
+++
+++&pcie1 {
+++	status = "okay";
+++};
+++
+++&snfi {
+++	status = "okay";
+++};
+++
+++&spi_nand {
+++	airoha,bmt;
+++
+++	partitions {
+++		compatible = "fixed-partitions";
+++		#address-cells = <1>;
+++		#size-cells = <1>;
+++
+++		partition@0 {
+++			label = "u-boot";
+++			reg = <0x0 0x7c000>;
+++			read-only;
+++		};
+++
+++		partition@1 {
+++			label = "u-boot-env";
+++			reg = <0x7c000 0x4000>;
+++		};
+++
+++		partition@2 {
+++			label = "art";
+++			reg = <0x80000 0x40000>;
+++		};
+++
+++		partition@3 {
+++			compatible = "denx,fit";
+++			label = "firmware";
+++			reg = <0xc0000 0x1800000>;
+++		};
+++
+++		partition@4 {
+++			label = "ubi-data";
+++			reg = <0x18c0000 0x5d20000>;
+++		};
+++	};
+++};
++diff --git a/configs/an7563_xiaomi_be5000_defconfig b/configs/an7563_xiaomi_be5000_defconfig
++new file mode 100644
++index 0000000..2222222
++--- /dev/null
+++++ b/configs/an7563_xiaomi_be5000_defconfig
++@@ -0,0 +1,76 @@
+++CONFIG_ARM=y
+++CONFIG_SYS_ARCH_TIMER=y
+++CONFIG_ARCH_AIROHA=y
+++CONFIG_POSITION_INDEPENDENT=y
+++CONFIG_TARGET_AN7563=y
+++CONFIG_TEXT_BASE=0x81E00000
+++CONFIG_SYS_MALLOC_F_LEN=0x4000
+++CONFIG_NR_DRAM_BANKS=1
+++CONFIG_ENV_SIZE=0x4000
+++CONFIG_ENV_OFFSET=0x7c000
+++CONFIG_DM_GPIO=y
+++CONFIG_DEFAULT_DEVICE_TREE="an7563-xiaomi-be5000"
+++CONFIG_SYS_LOAD_ADDR=0x81800000
+++CONFIG_BUILD_TARGET="u-boot.bin"
+++CONFIG_FIT=y
+++CONFIG_FIT_VERBOSE=y
+++CONFIG_LZMA=y
+++CONFIG_SYS_BOOTM_LEN=0x2000000
+++CONFIG_BOOTDELAY=3
+++CONFIG_DEFAULT_FDT_FILE="an7563-xiaomi-be5000"
+++CONFIG_SYS_PBSIZE=1049
+++CONFIG_SYS_CONSOLE_IS_IN_ENV=y
+++# CONFIG_DISPLAY_BOARDINFO is not set
+++CONFIG_HUSH_PARSER=y
+++CONFIG_SYS_PROMPT="U-Boot> "
+++CONFIG_SYS_MAXARGS=8
+++CONFIG_CMD_BOOTZ=y
+++CONFIG_CMD_BOOTMENU=y
+++# CONFIG_CMD_ELF is not set
+++# CONFIG_CMD_XIMG is not set
+++CONFIG_CMD_ARHT_FLASH=y
+++CONFIG_CMD_BIND=y
+++CONFIG_CMD_GPIO=y
+++CONFIG_CMD_MTD=y
+++# CONFIG_CMD_SETEXPR is not set
+++CONFIG_CMD_PING=y
+++CONFIG_CMD_EXT4=y
+++CONFIG_CMD_FAT=y
+++CONFIG_CMD_FS_GENERIC=y
+++CONFIG_CMD_MTDPARTS=y
+++CONFIG_CMD_LOG=y
+++CONFIG_ENV_OVERWRITE=y
+++CONFIG_ENV_IS_IN_MTD=y
+++CONFIG_ENV_RELOC_GD_ENV_ADDR=y
+++CONFIG_ENV_MTD_DEV="spi-nand0"
+++CONFIG_ENV_VARS_UBOOT_RUNTIME_CONFIG=y
+++CONFIG_NET_RANDOM_ETHADDR=y
+++CONFIG_SYS_RX_ETH_BUFFER=8
+++CONFIG_REGMAP=y
+++CONFIG_SYSCON=y
+++CONFIG_CLK=y
+++CONFIG_DMA=y
+++CONFIG_LED=y
+++CONFIG_LED_GPIO=y
+++# CONFIG_MMC is not set
+++CONFIG_MTD=y
+++CONFIG_DM_MTD=y
+++CONFIG_MTD_SPI_NAND=y
+++CONFIG_MTD_NAND_AIROHA_BMT=y
+++CONFIG_AIROHA_ETH=y
+++CONFIG_DM_MDIO=y
+++CONFIG_MDIO_MT7531_MMIO=y
+++CONFIG_CMD_MII=y
+++CONFIG_CMD_MDIO=y
+++CONFIG_PHY=y
+++CONFIG_PINCTRL=y
+++CONFIG_PINCONF=y
+++CONFIG_RAM=y
+++CONFIG_DM_SERIAL=y
+++CONFIG_SYS_NS16550=y
+++CONFIG_SPI=y
+++CONFIG_DM_SPI=y
+++CONFIG_AIROHA_SNFI_SPI=y
+++CONFIG_ENV_USE_DEFAULT_ENV_TEXT_FILE=y
+++CONFIG_ENV_DEFAULT_ENV_TEXT_FILE="defenvs/an7563_rfb_env"
+++CONFIG_SHA512=y
++-- 
++2.43.0
+diff --git a/package/boot/uboot-airoha/patches/905-env-mtd-fix-device-lookup-error-cleanup.patch b/package/boot/uboot-airoha/patches/905-env-mtd-fix-device-lookup-error-cleanup.patch
+new file mode 100644
+index 0000000000000000000000000000000000000000..8fdd8bff63a8c4fa71f6e70b39933392cabf1bc2
+--- /dev/null
++++ b/package/boot/uboot-airoha/patches/905-env-mtd-fix-device-lookup-error-cleanup.patch
+@@ -0,0 +1,29 @@
++From: Iscle <albertiscle9@gmail.com>
++Subject: [PATCH] env: mtd: do not release a device after lookup failure
++
++setup_mtd_device() leaves its output pointer untouched on error. Skip
++put_mtd_device() when lookup fails and only release the allocated buffer.
++Otherwise a missing environment device passes an uninitialized pointer
++to the MTD core and can trigger a BUG during boot.
++
++Signed-off-by: Iscle <albertiscle9@gmail.com>
++---
++--- a/env/mtd.c
+++++ b/env/mtd.c
++@@ -157,7 +157,7 @@
++ 
++ 	ret = setup_mtd_device(&mtd_env);
++ 	if (ret)
++-		goto out;
+++		goto free_buf;
++ 
++ 	sect_size = mtd_env->erasesize;
++ 
++@@ -192,6 +192,7 @@
++ out:
++ 	put_mtd_device(mtd_env);
++ 
+++free_buf:
++ 	free(buf);
++ 
++ 	return ret;
+diff --git a/package/boot/uboot-tools/uboot-envtools/files/airoha_an7563 b/package/boot/uboot-tools/uboot-envtools/files/airoha_an7563
+new file mode 100644
+index 0000000000000000000000000000000000000000..0ed9edc2c79ead4138babea84624ce48fa0f995b
+--- /dev/null
++++ b/package/boot/uboot-tools/uboot-envtools/files/airoha_an7563
+@@ -0,0 +1,23 @@
++#
++# Copyright (C) 2026 OpenWrt.org
++#
++
++[ -e /etc/config/ubootenv ] && exit 0
++
++touch /etc/config/ubootenv
++
++. /lib/uboot-envtools.sh
++. /lib/functions.sh
++
++board=$(board_name)
++
++case "$board" in
++xiaomi,be5000)
++	ubootenv_add_mtd "u-boot-env" "0x1c000" "0x4000" "0x20000"
++	;;
++esac
++
++config_load ubootenv
++config_foreach ubootenv_add_app_config
++
++exit 0

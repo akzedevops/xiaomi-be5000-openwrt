@@ -1,0 +1,24 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
+#include <assert.h>
+#include <stdbool.h>
+#include <stdint.h>
+#define __iomem
+typedef uint32_t u32;
+#define BIT(x) (1U<<(x))
+struct an7552_npu {char *regs,*fe;bool ppe_enabled,failed;unsigned ppe_saved[7];void *dev;};
+static char mailbox[0x3800],fe[0xb00];
+static int fail_poll,polls,restores;
+static void writel(u32 value,void *addr){if(addr==fe+0x800)restores++;}
+#define readl(x) 0U
+#define dev_err(...) ((void)0)
+#define readl_poll_timeout(...) (++polls==fail_poll)
+/* SOURCE static void native_ppe_stop( */
+int main(void){
+    for(int i=0;i<=3;i++){
+        struct an7552_npu n={.regs=mailbox,.fe=fe,.ppe_enabled=true};
+        fail_poll=i;polls=restores=0;
+        native_ppe_stop(&n);
+        assert(polls==3 && n.failed==(i!=0) && n.ppe_enabled==(i!=0));
+        assert(restores==(i==0));
+    }
+}

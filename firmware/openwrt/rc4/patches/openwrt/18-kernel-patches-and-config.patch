@@ -1,0 +1,4155 @@
+diff --git a/target/linux/airoha/patches-6.18/989-net-airoha-ppe-flush-flowtable-flows-on-flow-block-unbind.patch b/target/linux/airoha/patches-6.18/989-net-airoha-ppe-flush-flowtable-flows-on-flow-block-unbind.patch
+new file mode 100644
+index 0000000000000000000000000000000000000000..393c3d79cc4cbfba1b4e1d8ec047be0b81bb6e03
+--- /dev/null
++++ b/target/linux/airoha/patches-6.18/989-net-airoha-ppe-flush-flowtable-flows-on-flow-block-unbind.patch
+@@ -0,0 +1,109 @@
++From: Pavel Bragin <pabragin@yandex.ru>
++Subject: [PATCH] net: airoha: ppe: flush the flowtable flows when the flow block unbinds
++
++After a firewall reload (fw4 reload, a flowtable deleted or rebuilt with
++other flags or devices) the bound PPE entries of the old flowtable stay
++in the FOE table and keep forwarding in hardware with the NAT and the
++forward path of the old rules, and their airoha_flow_table_entry stays
++allocated. nf_tables unregisters the flowtable hooks, and with them the
++block callbacks (FLOW_BLOCK_UNBIND), in the commit phase and frees the
++flowtable later, so the FLOW_CLS_DESTROY of its flows never reaches the
++driver.
++
++When a net_device drops its last block callback, unbind and free the L3
++flows of the PPE. A flowtable that stays binds the flows that still have
++traffic again; a late DESTROY or STATS for a flushed cookie gets
++-ENOENT, which the flowtable ignores. L2 entries (tc flower users such
++as bridger) are kept, as nothing would add them again.
++
++Idea from the AN7563 series of lukasz1992 (openwrt/openwrt#26409,
++929-11); complements "replace a stale flow entry on cookie reuse".
++---
++--- a/drivers/net/ethernet/airoha/airoha_eth.c
+++++ b/drivers/net/ethernet/airoha/airoha_eth.c
++@@ -4570,8 +4570,11 @@
++ 			return -ENOENT;
++ 
++ 		if (!flow_block_cb_decref(block_cb)) {
+++			struct airoha_gdm_dev *gdm = netdev_priv(dev);
+++
++ 			flow_block_cb_remove(block_cb, f);
++ 			list_del(&block_cb->driver_list);
+++			airoha_ppe_flow_flush(gdm->eth);
++ 		}
++ 		return 0;
++ 	default:
++--- a/drivers/net/ethernet/airoha/airoha_eth.h
+++++ b/drivers/net/ethernet/airoha/airoha_eth.h
++@@ -825,6 +825,7 @@
++ int airoha_ppe_setup_tc_block_cb(struct airoha_ppe_dev *dev, void *type_data);
++ int airoha_ppe_init(struct airoha_eth *eth);
++ void airoha_ppe_deinit(struct airoha_eth *eth);
+++void airoha_ppe_flow_flush(struct airoha_eth *eth);
++ void airoha_ppe_init_upd_mem(struct airoha_gdm_dev *dev, const u8 *addr);
++ u32 airoha_ppe_get_total_num_entries(struct airoha_ppe *ppe);
++ struct airoha_foe_entry *airoha_ppe_foe_get_entry(struct airoha_ppe *ppe,
++--- a/drivers/net/ethernet/airoha/airoha_ppe.c
+++++ b/drivers/net/ethernet/airoha/airoha_ppe.c
++@@ -1432,6 +1432,61 @@
++ 	return err;
++ }
++ 
+++/* A net_device dropped its last flow block callback (FLOW_BLOCK_UNBIND):
+++ * the flowtable was deleted, e.g. rebuilt by a firewall reload. nf_tables
+++ * unregisters the flowtable hooks, and with them the block callbacks, in
+++ * the commit phase and frees the flowtable only later, so the
+++ * FLOW_CLS_DESTROY of its flows finds an empty callback list and never
+++ * gets here: their bound FOE entries would keep forwarding with the old
+++ * NAT and forward path until they age out. Unbind them now. A flowtable
+++ * that stays offers the flows that still have traffic again; a late
+++ * DESTROY or STATS for a flushed cookie gets -ENOENT, which the flowtable
+++ * ignores. L2 entries belong to tc flower users (bridger), which do not
+++ * add them again: keep them.
+++ */
+++void airoha_ppe_flow_flush(struct airoha_eth *eth)
+++{
+++	struct airoha_flow_table_entry *e;
+++	struct rhashtable_iter iter;
+++	struct hlist_node *n;
+++	HLIST_HEAD(flushed);
+++	int count = 0;
+++
+++	mutex_lock(&flow_offload_mutex);
+++	rhashtable_walk_enter(&eth->flow_table, &iter);
+++	rhashtable_walk_start(&iter);
+++	while ((e = rhashtable_walk_next(&iter))) {
+++		if (IS_ERR(e))
+++			continue;
+++
+++		if (e->type == FLOW_TYPE_L2)
+++			continue;
+++
+++		/* the walk may return an entry twice across a resize */
+++		if (rhashtable_remove_fast(&eth->flow_table, &e->node,
+++					   airoha_flow_table_params))
+++			continue;
+++
+++		airoha_ppe_foe_flow_remove_entry(eth->ppe, e);
+++		/* l2_subflow_node is used only by L2 subflows, which are
+++		 * not in the flow table
+++		 */
+++		hlist_add_head(&e->l2_subflow_node, &flushed);
+++	}
+++	rhashtable_walk_stop(&iter);
+++	rhashtable_walk_exit(&iter);
+++
+++	hlist_for_each_entry_safe(e, n, &flushed, l2_subflow_node) {
+++		kfree(e);
+++		count++;
+++	}
+++	mutex_unlock(&flow_offload_mutex);
+++
+++	if (count)
+++		dev_info(eth->dev, "flow block unbound: flushed %d PPE flows\n",
+++			 count);
+++}
+++
++ static int airoha_ppe_flow_offload_destroy(struct airoha_eth *eth,
++ 					   struct flow_cls_offload *f)
++ {
+diff --git a/target/linux/airoha/patches-6.18/990-net-airoha-ppe-do-not-decrement-the-TTL-of-bridged-flows.patch b/target/linux/airoha/patches-6.18/990-net-airoha-ppe-do-not-decrement-the-TTL-of-bridged-flows.patch
+new file mode 100644
+index 0000000000000000000000000000000000000000..90dc3301783cd07edc0f76d301f6deb105ff9776
+--- /dev/null
++++ b/target/linux/airoha/patches-6.18/990-net-airoha-ppe-do-not-decrement-the-TTL-of-bridged-flows.patch
+@@ -0,0 +1,27 @@
++From: Pavel Bragin <pabragin@yandex.ru>
++Subject: [PATCH] net: airoha: ppe: do not decrement the TTL of bridged flows
++
++airoha_ppe_foe_entry_prepare() sets AIROHA_FOE_IB1_BIND_TTL for every
++entry type. An L2 (bridge) entry is never used as such: its IPv4/IPv6
++subflows copy its IB1 bits except the packet type and the UDP bit, so
++bridged IP traffic offloaded by the PPE left with its TTL decremented,
++as if routed.
++
++Set the TTL bit only for routed entries, as in the xr1710g-openwrt tree
++(960-net-airoha-do-not-decrement-TTL-on-bridge-flows.patch).
++---
++--- a/drivers/net/ethernet/airoha/airoha_ppe.c
+++++ b/drivers/net/ethernet/airoha/airoha_ppe.c
++@@ -430,8 +430,10 @@
++ 	      FIELD_PREP(AIROHA_FOE_IB1_BIND_UDP, l4proto == IPPROTO_UDP) |
++ 	      FIELD_PREP(AIROHA_FOE_IB1_BIND_VLAN_LAYER, data->vlan.num) |
++ 	      FIELD_PREP(AIROHA_FOE_IB1_BIND_VPM, data->vlan.num) |
++-	      FIELD_PREP(AIROHA_FOE_IB1_BIND_PPPOE, data->pppoe.num) |
++-	      AIROHA_FOE_IB1_BIND_TTL;
+++	      FIELD_PREP(AIROHA_FOE_IB1_BIND_PPPOE, data->pppoe.num);
+++	/* A bridged frame keeps its TTL: L2 subflows inherit these IB1 bits */
+++	if (type != PPE_PKT_TYPE_BRIDGE)
+++		val |= AIROHA_FOE_IB1_BIND_TTL;
++ 	hwe->ib1 = val;
++ 
++ 	val = FIELD_PREP(AIROHA_FOE_IB2_PORT_AG, 0x1f);
+diff --git a/target/linux/airoha/patches-6.18/991-v7.4-net-dsa-mt7530-trap-frames-to-conduit-in-MFC-on-EN7581.patch b/target/linux/airoha/patches-6.18/991-v7.4-net-dsa-mt7530-trap-frames-to-conduit-in-MFC-on-EN7581.patch
+new file mode 100644
+index 0000000000000000000000000000000000000000..96b2ec18c2d7b6964f45ccf47c1342faeebede6c
+--- /dev/null
++++ b/target/linux/airoha/patches-6.18/991-v7.4-net-dsa-mt7530-trap-frames-to-conduit-in-MFC-on-EN7581.patch
+@@ -0,0 +1,39 @@
++From: Tao Gong <gongtao0607@gmail.com>
++Subject: [PATCH] net: dsa: mt7530: trap frames to conduit in MFC on EN7581 and AN7583
++
++On EN7581, STP BPDUs received on switch user ports never reach the CPU.
++
++Like MT7531 and MT7988, EN7581 and AN7583 only set the CPU port bitmap
++in MT7531_CFC and are skipped by mt753x_conduit_state_change(). On
++EN7581 this is not enough: trapped BPDUs reach the CPU only when
++MT7530_CPU_EN and MT7530_CPU_PORT are also set in MT753X_MFC. Add
++EN7581 and AN7583 to mt753x_conduit_state_change().
++
++[pabragin: also AN7563, whose switch is set up like EN7581 here]
++
++Fixes: 2b0229f67932 ("net: dsa: mt7530: Add EN7581 support")
++Fixes: d76556db10bf ("net: dsa: mt7530: Add AN7583 support")
++Acked-by: Lorenzo Bianconi <lorenzo.bianconi@oss.qualcomm.com>
++Signed-off-by: Tao Gong <gongtao0607@gmail.com>
++Link: https://patch.msgid.link/20261022205649.2351696-1-gongtao0607@gmail.com
++Signed-off-by: Paolo Abeni <pabeni@redhat.com>
++---
++--- a/drivers/net/dsa/mt7530.c
+++++ b/drivers/net/dsa/mt7530.c
++@@ -3320,12 +3320,13 @@
++ 	/* Set the CPU port to trap frames to for MT7530. Trapped frames will be
++ 	 * forwarded to the numerically smallest CPU port whose conduit
++ 	 * interface is up. On EN7581, trapped BPDUs do not reach the CPU port
++-	 * without this, even with the CPU port bitmap set. AN7583 is set up
++-	 * the same way as EN7581.
+++	 * without this, even with the CPU port bitmap set. AN7583 and AN7563
+++	 * are set up the same way as EN7581.
++ 	 */
++ 	if (priv->id != ID_MT7530 && priv->id != ID_MT7621 &&
++ 	    priv->id != ID_EN7528 &&
++-	    priv->id != ID_EN7581 && priv->id != ID_AN7583)
+++	    priv->id != ID_EN7581 && priv->id != ID_AN7583 &&
+++	    priv->id != ID_AN7563)
++ 		return;
++ 
++ 	mask = BIT(cpu_dp->index);
+diff --git a/target/linux/airoha/patches-6.18/992-v7.4-net-phy-air_en8811h-firmware-size-check-and-clk-init.patch b/target/linux/airoha/patches-6.18/992-v7.4-net-phy-air_en8811h-firmware-size-check-and-clk-init.patch
+new file mode 100644
+index 0000000000000000000000000000000000000000..9fae87f24b3e978159122806ff5abb31703941c5
+--- /dev/null
++++ b/target/linux/airoha/patches-6.18/992-v7.4-net-phy-air_en8811h-firmware-size-check-and-clk-init.patch
+@@ -0,0 +1,36 @@
++From: Pavel Bragin <pabragin@yandex.ru>
++Subject: [PATCH] net: phy: air_en8811h: firmware size check and clk_init_data init
++
++Two small fixes from Linux v7.4, folded for this tree:
++
++- daf0972d38e9 ("net: phy: air_en8811h: refuse a firmware blob that is
++  not a multiple of 4"): air_write_buf() reads 4 bytes per step and ran
++  past the end of a truncated blob.
++- 64adb67e4568 ("net: phy: air_en8811h: Make sure clk_init_data is fully
++  initialized"): the parent members of clk_init_data were left as stack
++  garbage.
++---
++--- a/drivers/net/phy/air_en8811h.c
+++++ b/drivers/net/phy/air_en8811h.c
++@@ -431,6 +431,12 @@
++ {
++ 	int saved_page;
++ 	int ret = 0;
+++
+++	if (fw->size % 4) {
+++		phydev_err(phydev, "firmware size %zu is not a multiple of 4\n",
+++			   fw->size);
+++		return -EINVAL;
+++	}
++ 
++ 	saved_page = phy_select_page(phydev, AIR_PHY_PAGE_EXTENDED_4);
++ 
++@@ -896,7 +902,7 @@
++ 
++ static int en8811h_clk_provider_setup(struct device *dev, struct clk_hw *hw)
++ {
++-	struct clk_init_data init;
+++	struct clk_init_data init = {};
++ 	int ret;
++ 
++ 	if (!IS_ENABLED(CONFIG_COMMON_CLK))
+diff --git a/target/linux/airoha/patches-6.18/993-net-airoha-an7552-hand-the-RX-buffers-to-the-radio-last.patch b/target/linux/airoha/patches-6.18/993-net-airoha-an7552-hand-the-RX-buffers-to-the-radio-last.patch
+new file mode 100644
+index 0000000000000000000000000000000000000000..cf7fbd5b61f8fa8785899a574a7c978caec224ad
+--- /dev/null
++++ b/target/linux/airoha/patches-6.18/993-net-airoha-an7552-hand-the-RX-buffers-to-the-radio-last.patch
+@@ -0,0 +1,87 @@
++From: Pavel Bragin <pabragin@yandex.ru>
++Subject: [PATCH] net: airoha: an7552: hand the RX buffers to the radio last
++
++an7552_npu_rro_setup() armed the two MT7992 RRO data rings (base, size,
++CPU index) first and only then, after initialising 1536 completion
++descriptors, wrote the base of the NPU completion ring. In between the
++radio already had receive buffers while its completion ring registers
++still pointed at the ring mt76 had installed. A frame received in that
++window was reported through the old ring and moved the completion DMA
++index, so the radio continued at index N of the NPU ring while the NPU
++firmware waited for index 0 forever. Nothing was received on either band
++until a reboot.
++
++At boot no station transmits yet. After an L1 SER under upload load the
++stations transmit all the time, and every recovery ended like this: the
++radio filled the completion ring (DMA index 0x5fe) and the firmware read
++index stayed at 0.
++
++Take the buffers away from the radio before touching anything, check that
++all three rings are at index 0, and arm the data rings as the last step,
++after the completion ring and the index memory are installed.
++
++Signed-off-by: Pavel Bragin <pabragin@yandex.ru>
++---
++--- a/drivers/net/ethernet/airoha/an7552_npu.c
+++++ b/drivers/net/ethernet/airoha/an7552_npu.c
++@@ -439,8 +439,6 @@
++ 	if (!radio)
++ 		return -ENOMEM;
++ 	ret = -EINVAL;
++-	if (readl(radio + 0x5c))
++-		goto release;
++ 	for (band = 0; band < 2; band++) {
++ 		if ((bases[band] & 15) || bases[band] < 0x80000000 ||
++ 		    bases[band] > 0xa0000000 - count * 16 ||
++@@ -452,10 +450,22 @@
++ 			ret = -ENOMEM;
++ 			goto release;
++ 		}
++-		if (readl(data_regs[band] + 12) || capacity[band] < 1536 ||
++-		    capacity[band] > 2048)
+++		if (capacity[band] < 1536 || capacity[band] > 2048)
++ 			goto release;
+++		/* Leave the radio no receive buffer until every ring below is
+++		 * in place. With a buffer it could report a frame through the
+++		 * completion ring that is still installed from before.
+++		 */
+++		writel(readl(data_regs[band] + 12), data_regs[band] + 8);
++ 	}
+++	/* The rings restart at index 0, which the firmware assumes too. */
+++	if (readl(radio + 0x5c) || readl(data_regs[0] + 12) ||
+++	    readl(data_regs[1] + 12)) {
+++		dev_err(ctx->dev, "RRO rings are not idle: %08x %08x %08x\n",
+++			readl(radio + 0x5c), readl(data_regs[0] + 12),
+++			readl(data_regs[1] + 12));
+++		goto release;
+++	}
++ 	writel(0, ctx->regs + 0x30d03c);
++ 	if (!ctx->rro_irq) {
++ 		ret = platform_get_irq(to_platform_device(ctx->dev), 5);
++@@ -499,11 +509,6 @@
++ 		writel(count - 2, control + 20);
++ 		writel(count - 1, control + 24);
++ 		writel(capacity[band], control + 44);
++-		writel(AN7552_RX_DATA_RING_HOST + band * 0x8000,
++-		       data_regs[band]);
++-		writel((readl(data_regs[band] + 4) & ~0xfffU) | count,
++-		       data_regs[band] + 4);
++-		writel(count - 2, data_regs[band] + 8);
++ 	}
++ 	for (i = 0; i < count; i++) {
++ 		void __iomem *desc =
++@@ -533,6 +538,14 @@
++ 	writel(BIT(18), ctx->regs + 0x30d030);
++ 	/* Publish receive rings before allowing the firmware to consume them. */
++ 	wmb();
+++	/* Hand the buffers to the radio last: from here on it receives. */
+++	for (band = 0; band < 2; band++) {
+++		writel(AN7552_RX_DATA_RING_HOST + band * 0x8000,
+++		       data_regs[band]);
+++		writel((readl(data_regs[band] + 4) & ~0xfffU) | count,
+++		       data_regs[band] + 4);
+++		writel(count - 2, data_regs[band] + 8);
+++	}
++ 	if (native_ppe_start(ctx))
++ 		dev_warn(ctx->dev,
++ 			 " PPE setup failed, keeping CPU receive path\n");
+diff --git a/target/linux/airoha/patches-6.18/994-net-airoha-an7552-do-not-wait-for-a-radio-in-reset.patch b/target/linux/airoha/patches-6.18/994-net-airoha-an7552-do-not-wait-for-a-radio-in-reset.patch
+new file mode 100644
+index 0000000000000000000000000000000000000000..9b6d036cfbd8dd226f7c24dde1c2d41c81b1e2ca
+--- /dev/null
++++ b/target/linux/airoha/patches-6.18/994-net-airoha-an7552-do-not-wait-for-a-radio-in-reset.patch
+@@ -0,0 +1,151 @@
++From: Pavel Bragin <pabragin@yandex.ru>
++Subject: [PATCH] net: airoha: an7552: do not wait for a radio in reset when stopping
++
++an7552_npu_stop() drains the Ethernet -> Wi-Fi direction: it waits until
++the firmware has consumed the TDMA rings and until the radio has completed
++every frame queued to it directly. When the stop is part of a radio
++recovery neither can happen. The radio does not take frames, so the
++firmware cannot finish the ring, and it has dropped the frames it held, so
++their TXFREE never comes. The drain timed out, the NPU was marked failed,
++an7552_npu_prepare() returned -EIO and the recovery could not complete:
++
++  an7552-npu: direct packets still owned by radio; ...
++  an7552-npu: TDMA drain failed; reserved buffers retained
++  mt7996e: NPU recovery failed: -5
++  mt7996e: chip full reset failed   (repeated forever)
++
++The TDMA rings then stayed detached, so the Ethernet side of the access
++point stopped as well. Seen on an L1 SER during a Wi-Fi download.
++
++Add an7552_npu_radio_lost() for the radio driver to call before the stop.
++The stop then only waits for the TDMA engine and for the firmware to leave
++both bands. The firmware rebuilds its buffer and token pool when both bands
++start again, so nothing is leaked.
++
++Signed-off-by: Pavel Bragin <pabragin@yandex.ru>
++---
++--- a/drivers/net/ethernet/airoha/an7552_npu.c
+++++ b/drivers/net/ethernet/airoha/an7552_npu.c
++@@ -44,6 +44,8 @@
++ 	/* Protects the shared replay command mailbox and staging buffer. */
++ 	spinlock_t pn_lock;
++ 	bool attached, running, failed, stopping, pn_failed;
+++	/* The radio is being reset and has dropped the frames it held. */
+++	bool radio_lost;
++ 	bool ppe_enabled, tdma_enabled;
++ 	u32 pn_sequence, errors;
++ 	int queue_error;
++@@ -872,8 +874,19 @@
++ 			usleep_range(1000, 2000);
++ 		}
++ 	}
+++	ctx->radio_lost = false;
++ }
++ EXPORT_SYMBOL_GPL(an7552_npu_stop);
+++
+++/* Call before an7552_npu_stop() when the radio is being reset: the stop then
+++ * does not wait for frames the radio will never complete.
+++ */
+++void an7552_npu_radio_lost(struct an7552_npu *ctx)
+++{
+++	if (ctx && ctx->running && !ctx->stopping)
+++		ctx->radio_lost = true;
+++}
+++EXPORT_SYMBOL_GPL(an7552_npu_radio_lost);
++ 
++ static int an7552_npu_forward_setup(struct an7552_npu *ctx, u32 band, u32 bss,
++ 				    u32 wcid, u32 flags, u32 start,
++@@ -903,7 +916,7 @@
++ 	return 0;
++ }
++ 
++-static int an7552_npu_forward_stop(struct an7552_npu *ctx)
+++static int an7552_npu_forward_stop(struct an7552_npu *ctx, bool lost)
++ {
++ 	void __iomem *control = ctx->regs + 0x3000 + AN7552_FORWARD_CONTROL;
++ 	u32 completed;
++@@ -911,16 +924,26 @@
++ 
++ 	if (!ctx->running)
++ 		return -ENODEV;
++-	ret = readl_poll_timeout(control + 36, completed,
++-				 completed == readl(control + 32), 100, 500000);
++-	if (ret) {
++-		dev_err(ctx->dev,
++-			" direct packets still owned by radio; preserve reserved buffers until reset\n");
++-		return ret;
+++	if (!lost) {
+++		ret = readl_poll_timeout(control + 36, completed,
+++					 completed == readl(control + 32), 100,
+++					 500000);
+++		if (ret) {
+++			dev_err(ctx->dev,
+++				" direct packets still owned by radio; preserve reserved buffers until reset\n");
+++			return ret;
+++		}
++ 	}
++ 	writel(0, control);
++-	return readl_poll_timeout(control + 56, completed, !completed, 100,
++-				  100000);
+++	ret = readl_poll_timeout(control + 56, completed, !completed, 100,
+++				 100000);
+++	/* A radio in reset never completes the frames it held. The firmware
+++	 * has left both bands and rebuilds its buffer and token pool on the
+++	 * next start; drop the counters that would report the ring as busy.
+++	 */
+++	if (!ret && lost)
+++		memset_io(control, 0, 64);
+++	return ret;
++ }
++ 
++ bool an7552_npu_forward_path(struct an7552_npu *ctx, u32 band, u32 bss,
++@@ -1112,6 +1135,7 @@
++ static void tdma_stop(struct an7552_npu *ctx)
++ {
++ 	void __iomem *control = ctx->regs + 0x3000;
+++	bool lost = ctx->radio_lost;
++ 	u32 value;
++ 	unsigned int q, i;
++ 	int ret;
++@@ -1121,7 +1145,10 @@
++ 	writel(readl(ctx->fe + 0xa04) & ~BIT(2), ctx->fe + 0xa04);
++ 	ret = readl_poll_timeout(ctx->fe + 0xa04, value, !(value & BIT(3)), 100,
++ 				 100000);
++-	if (!ret) {
+++	/* The firmware cannot hand frames to a radio in reset, so it would
+++	 * never finish the ring: what is left there is dropped.
+++	 */
+++	if (!ret && !lost) {
++ 		for (q = 0; q < 2; q++) {
++ 			ret = readl_poll_timeout(
++ 				control + AN7552_TDMA_CONTROL + 4 + q * 4,
++@@ -1132,7 +1159,7 @@
++ 		}
++ 	}
++ 	if (!ret)
++-		ret = an7552_npu_forward_stop(ctx);
+++		ret = an7552_npu_forward_stop(ctx, lost);
++ 	writel(0, control + AN7552_TDMA_CONTROL);
++ 	if (readl_poll_timeout(control + AN7552_STRIDE + 48, value, !value, 100,
++ 			       100000))
++--- a/include/linux/soc/airoha/an7552_npu.h
+++++ b/include/linux/soc/airoha/an7552_npu.h
++@@ -39,6 +39,7 @@
++ void an7552_npu_tx_setup(struct an7552_npu *ctx, unsigned int band, u32 base,
++ 			 u32 count);
++ void an7552_npu_stop(struct an7552_npu *ctx);
+++void an7552_npu_radio_lost(struct an7552_npu *ctx);
++ int an7552_npu_prepare(struct an7552_npu *ctx, bool full);
++ int an7552_npu_queues_start(struct an7552_npu *ctx);
++ int an7552_npu_start(struct an7552_npu *ctx);
++@@ -180,6 +181,10 @@
++ {
++ }
++ 
+++static inline void an7552_npu_radio_lost(struct an7552_npu *ctx)
+++{
+++}
+++
++ static inline bool an7552_npu_forward_path(struct an7552_npu *ctx, u32 band,
++ 					   u32 bss, u32 wcid)
++ {
+diff --git a/target/linux/airoha/patches-6.18/995-net-airoha-validate-an7563-tx-completions.patch b/target/linux/airoha/patches-6.18/995-net-airoha-validate-an7563-tx-completions.patch
+new file mode 100644
+index 0000000000000000000000000000000000000000..2de99f4297edd67b27aebbffe3618cef64bfa299
+--- /dev/null
++++ b/target/linux/airoha/patches-6.18/995-net-airoha-validate-an7563-tx-completions.patch
+@@ -0,0 +1,417 @@
++Subject: [PATCH] net: airoha: validate AN7563 TX completion ownership
++
++Adapted from iscle/openwrt at 30b833ae5b8a6ba94149268c47a8493308a0ee04.
++
++diff --git a/drivers/net/ethernet/airoha/airoha_eth.c b/drivers/net/ethernet/airoha/airoha_eth.c
++index dbf863a..aa0c53f 100755
++--- a/drivers/net/ethernet/airoha/airoha_eth.c
+++++ b/drivers/net/ethernet/airoha/airoha_eth.c
++@@ -8,6 +8,7 @@
++ #include <linux/of_net.h>
++ #include <linux/of_reserved_mem.h>
++ #include <linux/mfd/syscon.h>
+++#include <linux/panic.h>
++ #include <linux/platform_device.h>
++ #include <linux/reboot.h>
++ #include <linux/regmap.h>
++@@ -1332,7 +1333,8 @@ static void airoha_qdma_wake_netdev_txqs(struct airoha_queue *q)
++ 
++ 			netdev = netdev_from_priv(dev);
++ 			for (j = 0; j < netdev->num_tx_queues; j++) {
++-				if (airoha_qdma_get_txq(qdma, j) != qid)
+++				if (eth->soc->version != 0x7563 &&
+++				    airoha_qdma_get_txq(qdma, j) != qid)
++ 					continue;
++ 
++ 				netif_wake_subqueue(netdev, j);
++@@ -1361,6 +1363,51 @@ static void airoha_unmap_xmit_buf(struct airoha_eth *eth,
++ 	e->dma_type = AIROHA_DMA_UNMAPPED;
++ }
++ 
+++/* Called with the TX ring locked after its completion report and writeback. */
+++static bool airoha_tx_complete_report(struct airoha_queue *q, u32 index)
+++{
+++	struct airoha_queue_entry *e = &q->entry[index];
+++	struct airoha_qdma_desc *desc = &q->desc[index];
+++	struct airoha_eth *eth = q->qdma->eth;
+++	struct sk_buff *skb;
+++	u32 ctrl;
+++
+++	if (e->dma_type == AIROHA_DMA_UNMAPPED)
+++		return false;
+++	ctrl = le32_to_cpu(READ_ONCE(desc->ctrl));
+++	if (!(ctrl & (QDMA_DESC_DONE_MASK | QDMA_DESC_DROP_MASK)))
+++		return false;
+++	dma_rmb();
+++	e->tx_report_pending = false;
+++	skb = e->skb;
+++	e->skb = NULL;
+++
+++	airoha_unmap_xmit_buf(eth, e);
+++	list_add_tail(&e->list, &q->tx_list);
+++
+++	/* no stale DONE for a later report of this slot */
+++	WRITE_ONCE(desc->ctrl, 0);
+++	WRITE_ONCE(desc->msg0, 0);
+++	WRITE_ONCE(desc->msg1, 0);
+++	q->queued--;
+++
+++	if (skb) {
+++		struct airoha_gdm_dev *dev = netdev_priv(skb->dev);
+++		u16 qidx = skb_get_queue_mapping(skb);
+++		struct netdev_queue *txq;
+++
+++		txq = skb_get_tx_queue(skb->dev, skb);
+++
+++		spin_lock_bh(&dev->txq_lock[qidx]);
+++		netdev_tx_completed_queue(txq, 1, skb->len);
+++		spin_unlock_bh(&dev->txq_lock[qidx]);
+++
+++		dev_kfree_skb_any(skb);
+++	}
+++
+++	return true;
+++}
+++
++ static int airoha_qdma_tx_napi_poll(struct napi_struct *napi, int budget)
++ {
++ 	struct airoha_tx_irq_queue *irq_q;
++@@ -1380,17 +1427,16 @@ static int airoha_qdma_tx_napi_poll(struct napi_struct *napi, int budget)
++ 	irq_queued = FIELD_GET(IRQ_ENTRY_LEN_MASK, status);
++ 
++ 	while (irq_queued > 0 && done < budget) {
++-		u32 qid, val = irq_q->q[head];
++-		struct airoha_qdma_desc *desc;
+++		u32 qid, val = READ_ONCE(irq_q->q[head]);
++ 		struct airoha_queue_entry *e;
++ 		struct airoha_queue *q;
++-		u32 index, desc_ctrl;
++-		struct sk_buff *skb;
+++		u32 index;
++ 
++-		if (val == 0xff)
+++		if (val == U32_MAX)
++ 			break;
++ 
++-		irq_q->q[head] = 0xff; /* mark as done */
+++		dma_rmb();
+++		WRITE_ONCE(irq_q->q[head], U32_MAX);
++ 		head = (head + 1) % irq_q->size;
++ 		irq_queued--;
++ 		done++;
++@@ -1412,7 +1458,6 @@ static int airoha_qdma_tx_napi_poll(struct napi_struct *napi, int budget)
++ 		if (!q->queued)
++ 			goto unlock;
++ 
++-		desc = &q->desc[index];
++ 		e = &q->entry[index];
++ 
++ 		/* A report for an entry that is not in flight (already
++@@ -1426,57 +1471,14 @@ static int airoha_qdma_tx_napi_poll(struct napi_struct *napi, int budget)
++ 			goto unlock;
++ 		}
++ 
++-		/* On AN7563 the report can arrive before the descriptor write
++-		 * back: give DONE a few microseconds instead of dropping the
++-		 * report, which would leave the entry in flight for good.
++-		 */
++-		desc_ctrl = le32_to_cpu(READ_ONCE(desc->ctrl));
++-		if (!(desc_ctrl & (QDMA_DESC_DONE_MASK | QDMA_DESC_DROP_MASK)) &&
++-		    eth->soc->version == 0x7563) {
++-			int try;
++-
++-			for (try = 0; try < 20; try++) {
++-				udelay(1);
++-				dma_rmb();
++-				desc_ctrl = le32_to_cpu(READ_ONCE(desc->ctrl));
++-				if (desc_ctrl & (QDMA_DESC_DONE_MASK |
++-						 QDMA_DESC_DROP_MASK))
++-					break;
++-			}
++-		}
++-
++-		if (!(desc_ctrl & QDMA_DESC_DONE_MASK) &&
++-		    !(desc_ctrl & QDMA_DESC_DROP_MASK)) {
+++		if (!airoha_tx_complete_report(q, index)) {
+++			/* The notification may precede descriptor writeback. */
+++			if (eth->soc->version == 0x7563)
+++				e->tx_report_pending = true;
++ 			eth->tx_report_late++;
++ 			goto unlock;
++ 		}
++ 
++-		skb = e->skb;
++-		e->skb = NULL;
++-
++-		airoha_unmap_xmit_buf(eth, e);
++-		list_add_tail(&e->list, &q->tx_list);
++-
++-		/* no stale DONE for a later report of this slot */
++-		WRITE_ONCE(desc->ctrl, 0);
++-		WRITE_ONCE(desc->msg0, 0);
++-		WRITE_ONCE(desc->msg1, 0);
++-		q->queued--;
++-
++-		if (skb) {
++-			struct airoha_gdm_dev *dev = netdev_priv(skb->dev);
++-			u16 qidx = skb_get_queue_mapping(skb);
++-			struct netdev_queue *txq;
++-
++-			txq = skb_get_tx_queue(skb->dev, skb);
++-
++-			spin_lock_bh(&dev->txq_lock[qidx]);
++-			netdev_tx_completed_queue(txq, 1, skb->len);
++-			spin_unlock_bh(&dev->txq_lock[qidx]);
++-
++-			dev_kfree_skb_any(skb);
++-		}
++-
++ 		if (q->txq_stopped && q->ndesc - q->queued >= q->free_thr) {
++ 			/* Since multiple net_device TX queues can share the
++ 			 * same hw QDMA TX queue, there is no guarantee we have
++@@ -1636,6 +1638,15 @@ static int airoha_qdma_init_tx(struct airoha_qdma *qdma)
++ 	return 0;
++ }
++ 
+++static void airoha_dma_timeout(struct airoha_eth *eth, const char *engine)
+++{
+++	if (eth->soc->version == 0x7563) {
+++		WRITE_ONCE(panic_timeout, 0);
+++		panic("AN7563 %s DMA ownership unresolved; power cycle required", engine);
+++	}
+++	dev_warn(eth->dev, "%s DMA busy timeout\n", engine);
+++}
+++
++ static void airoha_qdma_tx_cleanup(struct airoha_qdma *qdma)
++ {
++ 	u32 status;
++@@ -1647,7 +1658,7 @@ static void airoha_qdma_tx_cleanup(struct airoha_qdma *qdma)
++ 			      !(status & GLOBAL_CFG_TX_DMA_BUSY_MASK),
++ 			      USEC_PER_MSEC, 50 * USEC_PER_MSEC, true,
++ 			      qdma, REG_QDMA_GLOBAL_CFG))
++-		dev_warn(qdma->eth->dev, "QDMA TX DMA busy timeout\n");
+++		airoha_dma_timeout(qdma->eth, "QDMA TX");
++ 
++ 	for (i = 0; i < ARRAY_SIZE(qdma->q_tx); i++) {
++ 		struct airoha_queue *q = &qdma->q_tx[i];
++@@ -2158,7 +2169,7 @@ static void airoha_qdma_cleanup(struct airoha_eth *eth,
++ 				      !(status & GLOBAL_CFG_RX_DMA_BUSY_MASK),
++ 				      USEC_PER_MSEC, 50 * USEC_PER_MSEC, true,
++ 				      qdma, REG_QDMA_GLOBAL_CFG))
++-			dev_warn(eth->dev, "QDMA RX DMA busy timeout\n");
+++			airoha_dma_timeout(eth, "QDMA RX");
++ 	}
++ 
++ 	for (i = 0; i < ARRAY_SIZE(qdma->q_rx); i++) {
++@@ -2526,91 +2537,30 @@ static void airoha_an7563_fe_recover(struct airoha_eth *eth, const char *why)
++ 	mutex_unlock(&eth->stall_lock);
++ }
++ 
++-/* The TX done queue occasionally reports a descriptor before its DONE bit
++- * is visible; airoha_qdma_tx_napi_poll() then consumes the report without
++- * releasing the descriptor, and every such loss leaves q->queued one higher.
++- * After a few thousand losses the driver sees the ring as full, stops the
++- * netdev queues for good and transmits nothing while the hardware ring is
++- * idle. Release such descriptors here: every in-flight entry whose DONE bit
++- * is set, or all of them when the hardware has consumed the whole ring
++- * (CPU index == DMA index).
+++/* Revisit only reports observed by NAPI before their descriptor writeback.
+++ * An idle ring or elapsed time does not transfer buffer ownership.
++  */
++ static u32 airoha_an7563_tx_reclaim_qdma(struct airoha_eth *eth, int id)
++ {
++-	struct airoha_qdma *qdma = &eth->qdma[id];
++-	struct airoha_queue *q = &qdma->q_tx[0];
++-	u32 cpu, dma, n = 0, queued;
++-	bool idle, settled;
++-	int i;
+++	struct airoha_queue *q = &eth->qdma[id].q_tx[0];
+++	int i, queued;
+++	unsigned int n = 0;
++ 
++ 	if (!q->ndesc)
++ 		return 0;
++ 
++ 	spin_lock_bh(&q->lock);
++-
++-	cpu = FIELD_GET(TX_RING_CPU_IDX_MASK,
++-			airoha_qdma_rr(qdma, REG_TX_CPU_IDX(0)));
++-	dma = FIELD_GET(TX_RING_DMA_IDX_MASK,
++-			airoha_qdma_rr(qdma, REG_TX_DMA_IDX(0)));
++-	idle = cpu == dma;
++-
++-	/* airoha_qdma_tx_napi_poll() normally releases every entry; only
++-	 * entries still in flight a whole tick after the hardware went idle,
++-	 * with nothing queued in between, are lost
++-	 */
++-	settled = idle && q->queued && cpu == eth->tx_reclaim_cpu[id] &&
++-		  q->queued == eth->tx_reclaim_queued[id];
++-	eth->tx_reclaim_cpu[id] = cpu;
++-	eth->tx_reclaim_queued[id] = q->queued;
++-
++-	for (i = 0; settled && i < q->ndesc && q->queued; i++) {
++-		struct airoha_queue_entry *e = &q->entry[i];
++-		struct airoha_qdma_desc *desc = &q->desc[i];
++-		struct sk_buff *skb = e->skb;
++-
++-		if (e->dma_type == AIROHA_DMA_UNMAPPED)
++-			continue;
++-
++-		/* a stale done-queue report for this entry is skipped by
++-		 * airoha_qdma_tx_napi_poll() as the DONE bit is gone
++-		 */
++-		WRITE_ONCE(desc->ctrl, 0);
++-		e->skb = NULL;
++-		airoha_unmap_xmit_buf(eth, e);
++-		list_add_tail(&e->list, &q->tx_list);
++-		WRITE_ONCE(desc->msg0, 0);
++-		WRITE_ONCE(desc->msg1, 0);
++-		q->queued--;
++-		n++;
++-
++-		if (skb) {
++-			struct airoha_gdm_dev *dev = netdev_priv(skb->dev);
++-			u16 qidx = skb_get_queue_mapping(skb);
++-			struct netdev_queue *txq;
++-
++-			txq = skb_get_tx_queue(skb->dev, skb);
++-			spin_lock_bh(&dev->txq_lock[qidx]);
++-			netdev_tx_completed_queue(txq, 1, skb->len);
++-			spin_unlock_bh(&dev->txq_lock[qidx]);
++-			dev_kfree_skb_any(skb);
++-		}
+++	for (i = 0; q->queued && i < q->ndesc; i++) {
+++		if (q->entry[i].tx_report_pending && airoha_tx_complete_report(q, i))
+++			n++;
++ 	}
++-
++-	queued = q->queued;
++ 	if (n) {
++ 		eth->tx_reclaimed += n;
++ 		if (q->txq_stopped && q->ndesc - q->queued >= q->free_thr)
++ 			airoha_qdma_wake_netdev_txqs(q);
++ 	}
++-
+++	queued = q->queued;
++ 	spin_unlock_bh(&q->lock);
++-
++-	if (n)
++-		dev_info_ratelimited(eth->dev,
++-				     "reclaimed %u TX descriptors on QDMA%d (%u so far, ring %s, %u queued)\n",
++-				     n, id, eth->tx_reclaimed,
++-				     idle ? "idle" : "busy", queued);
++-
++ 	return queued;
++ }
++ 
++@@ -3527,9 +3477,25 @@ static netdev_tx_t airoha_an7563_dev_xmit(struct sk_buff *skb,
++ 	if (WARN_ON_ONCE(!q->ndesc))
++ 		goto drop;
++ 
+++	spin_lock_bh(&q->lock);
+++
+++	if (q->flushing)
+++		goto drop_unlock;
+++
+++	txq = skb_get_tx_queue(dev, skb);
+++	nr_frags = (dev->features & NETIF_F_SG) ?
+++		   1 + skb_shinfo(skb)->nr_frags : 1;
+++	if (q->queued + nr_frags >= q->ndesc) {
+++		netif_tx_stop_queue(txq);
+++		q->txq_stopped = true;
+++		spin_unlock_bh(&q->lock);
+++
+++		return NETDEV_TX_BUSY;
+++	}
+++
++ 	/* The stack hands over fragments only with NETIF_F_SG. */
++ 	if (!(dev->features & NETIF_F_SG) && skb_linearize(skb))
++-		goto drop;
+++		goto drop_unlock;
++ 
++ 	/* The stack leaves CHECKSUM_PARTIAL only with the checksum features
++ 	 * on. The QDMA then fills in the IP, TCP and UDP checksums; the
++@@ -3542,7 +3508,7 @@ static netdev_tx_t airoha_an7563_dev_xmit(struct sk_buff *skb,
++ 	 */
++ 	if (skb->ip_summed == CHECKSUM_PARTIAL) {
++ 		if (skb_cow_head(skb, 0))
++-			goto drop;
+++			goto drop_unlock;
++ 
++ 		if (skb_is_gso(skb) &&
++ 		    (skb_shinfo(skb)->gso_type & (SKB_GSO_TCPV4 |
++@@ -3565,21 +3531,6 @@ static netdev_tx_t airoha_an7563_dev_xmit(struct sk_buff *skb,
++ 			  ((struct airoha_gdm_dev *)netdev_priv(dev))->port->id) |
++ 	       FIELD_PREP(QDMA_ETH_TXMSG_METER_MASK, 0x7f);
++ 
++-	spin_lock_bh(&q->lock);
++-
++-	if (q->flushing)
++-		goto drop_unlock;
++-
++-	txq = skb_get_tx_queue(dev, skb);
++-	nr_frags = 1 + skb_shinfo(skb)->nr_frags;
++-	if (q->queued + nr_frags >= q->ndesc) {
++-		netif_tx_stop_queue(txq);
++-		q->txq_stopped = true;
++-		spin_unlock_bh(&q->lock);
++-
++-		return NETDEV_TX_BUSY;
++-	}
++-
++ 	/* Move the MTK tag into the descriptor only once the frame is sure
++ 	 * to be queued: on NETDEV_TX_BUSY the stack sends the same skb again
++ 	 * and a second pass would take the real EtherType for a tag.
++@@ -3612,6 +3563,7 @@ static netdev_tx_t airoha_an7563_dev_xmit(struct sk_buff *skb,
++ 		u32 val;
++ 
++ 		list_move_tail(&e->list, &tx_list);
+++		e->tx_report_pending = false;
++ 		e->skb = i == nr_frags - 1 ? skb : NULL;
++ 		e->dma_addr = dma_addr;
++ 		e->dma_len = len;
++@@ -3669,9 +3621,8 @@ static netdev_tx_t airoha_an7563_dev_xmit(struct sk_buff *skb,
++ 		q->txq_stopped = true;
++ 	}
++ 
++-	if (netif_xmit_stopped(txq) || !netdev_xmit_more())
++-		airoha_qdma_rmw(qdma, REG_TX_CPU_IDX(0), TX_RING_CPU_IDX_MASK,
++-				FIELD_PREP(TX_RING_CPU_IDX_MASK, next));
+++	airoha_qdma_rmw(qdma, REG_TX_CPU_IDX(0), TX_RING_CPU_IDX_MASK,
+++			FIELD_PREP(TX_RING_CPU_IDX_MASK, next));
++ 
++ 	spin_unlock_bh(&q->lock);
++ 
++@@ -5670,8 +5621,9 @@ static void airoha_shutdown(struct platform_device *pdev)
++ 		airoha_qdma_clear(qdma, REG_QDMA_GLOBAL_CFG,
++ 				  GLOBAL_CFG_TX_DMA_EN_MASK |
++ 				  GLOBAL_CFG_RX_DMA_EN_MASK);
++-		readl_poll_timeout(qdma->regs + REG_QDMA_GLOBAL_CFG, val,
++-				   !(val & busy), 10, 10000);
+++		if (readl_poll_timeout(qdma->regs + REG_QDMA_GLOBAL_CFG, val,
+++				       !(val & busy), 10, 10000))
+++			airoha_dma_timeout(eth, "QDMA shutdown");
++ 	}
++ }
++ 
++diff --git a/drivers/net/ethernet/airoha/airoha_eth.h b/drivers/net/ethernet/airoha/airoha_eth.h
++index 78d7c5b..7006aa9 100755
++--- a/drivers/net/ethernet/airoha/airoha_eth.h
+++++ b/drivers/net/ethernet/airoha/airoha_eth.h
++@@ -199,6 +199,7 @@ struct airoha_queue_entry {
++ 			struct list_head list;
++ 			struct sk_buff *skb;
++ 			enum airoha_dma_map_type dma_type;
+++			bool tx_report_pending;
++ 		};
++ 	};
++ 	dma_addr_t dma_addr;
++@@ -732,8 +733,6 @@ struct airoha_eth {
++ 	u32 tx_report_stale;
++ 	u32 tx_report_late;
++ 	/* TX ring state at the previous monitor tick */
++-	u32 tx_reclaim_cpu[AIROHA_MAX_NUM_QDMA];
++-	u32 tx_reclaim_queued[AIROHA_MAX_NUM_QDMA];
++ };
++ 
++ u32 airoha_rr(void __iomem *base, u32 offset);
+diff --git a/target/linux/airoha/patches-6.18/996-net-airoha-serialize-native-npu-shutdown.patch b/target/linux/airoha/patches-6.18/996-net-airoha-serialize-native-npu-shutdown.patch
+new file mode 100644
+index 0000000000000000000000000000000000000000..bd26146f12ce0c7453032193ffd5fa95d8204af0
+--- /dev/null
++++ b/target/linux/airoha/patches-6.18/996-net-airoha-serialize-native-npu-shutdown.patch
+@@ -0,0 +1,538 @@
++Subject: [PATCH] net: airoha: serialize terminal native NPU shutdown
++
++Adapted from iscle/openwrt at 30b833ae5b8a6ba94149268c47a8493308a0ee04.
++
++diff --git a/drivers/net/ethernet/airoha/an7552_npu.c b/drivers/net/ethernet/airoha/an7552_npu.c
++index ba2e9a0..f91995f 100755
++--- a/drivers/net/ethernet/airoha/an7552_npu.c
+++++ b/drivers/net/ethernet/airoha/an7552_npu.c
++@@ -11,7 +11,9 @@
++ #include <linux/of_address.h>
++ #include <linux/of_platform.h>
++ #include <linux/of_reserved_mem.h>
+++#include <linux/panic.h>
++ #include <linux/platform_device.h>
+++#include <linux/wait.h>
++ #include <linux/seq_file.h>
++ #include <linux/spinlock.h>
++ #include <linux/soc/airoha/an7552_npu.h>
++@@ -39,6 +41,15 @@ struct an7552_npu {
++ 	void __iomem *regs, *ram, *fe, *pool;
++ 	/* Serializes attachment, boot and teardown of the radio consumer. */
++ 	struct mutex attach_lock;
+++	/* Setup can be entered under an mt76 queue spinlock. Shutdown closes
+++	 * admission, waits for existing users, then proves DMA quiescence.
+++	 */
+++	spinlock_t setup_lock;
+++	wait_queue_head_t setup_wait;
+++	unsigned int setup_users;
+++	bool shutdown;
+++	bool shutdown_complete;
+++	bool cores_started;
++ 	/* Serializes station table updates with the two-core quiesce handshake. */
++ 	spinlock_t station_lock;
++ 	/* Protects the shared replay command mailbox and staging buffer. */
++@@ -69,6 +80,47 @@ struct an7552_npu {
++ 	struct dentry *debugfs;
++ };
++ 
+++static bool an7552_npu_setup_enter(struct an7552_npu *ctx)
+++{
+++	unsigned long flags;
+++	bool admitted;
+++
+++	spin_lock_irqsave(&ctx->setup_lock, flags);
+++	admitted = !ctx->shutdown;
+++	if (admitted)
+++		ctx->setup_users++;
+++	spin_unlock_irqrestore(&ctx->setup_lock, flags);
+++	return admitted;
+++}
+++
+++static void an7552_npu_setup_exit(struct an7552_npu *ctx)
+++{
+++	unsigned long flags;
+++	bool idle;
+++
+++	spin_lock_irqsave(&ctx->setup_lock, flags);
+++	idle = !--ctx->setup_users;
+++	spin_unlock_irqrestore(&ctx->setup_lock, flags);
+++	if (idle)
+++		wake_up_all(&ctx->setup_wait);
+++}
+++
+++/* Called in process context with attach_lock held. A stuck setup must
+++ * never allow shutdown to continue into DDR reuse by the bootloader.
+++ */
+++static void an7552_npu_close_setup(struct an7552_npu *ctx)
+++{
+++	unsigned long flags;
+++
+++	spin_lock_irqsave(&ctx->setup_lock, flags);
+++	ctx->shutdown = true;
+++	spin_unlock_irqrestore(&ctx->setup_lock, flags);
+++	wait_event(ctx->setup_wait, !READ_ONCE(ctx->setup_users));
+++	/* Pair with the last exit's unlock even when wait_event did not sleep. */
+++	spin_lock_irqsave(&ctx->setup_lock, flags);
+++	spin_unlock_irqrestore(&ctx->setup_lock, flags);
+++}
+++
++ static void tdma_stop(struct an7552_npu *ctx);
++ static bool station_ready(struct an7552_npu *ctx, u32 band, u32 bss, u32 wcid);
++ static irqreturn_t txfree_interrupt(int irq, void *context);
++@@ -245,7 +297,7 @@ static int native_txfree_setup(struct an7552_npu *ctx, u32 band, u32 base,
++ 		band, base, physical, regs, start);
++ 	return 0;
++ }
++-int an7552_npu_txfree_setup(struct an7552_npu *ctx, u32 band, u32 base,
+++static int __an7552_npu_txfree_setup(struct an7552_npu *ctx, u32 band, u32 base,
++ 			    u32 count, u32 regs, void (*notify)(void *),
++ 			    void *context)
++ {
++@@ -269,6 +321,21 @@ int an7552_npu_txfree_setup(struct an7552_npu *ctx, u32 band, u32 base,
++ 		ctx->queue_error = ret;
++ 	return ret;
++ }
+++
+++int an7552_npu_txfree_setup(struct an7552_npu *ctx, u32 band, u32 base,
+++			    u32 count, u32 regs, void (*notify)(void *),
+++			    void *context)
+++{
+++	int ret;
+++
+++	if (!ctx)
+++		return 0;
+++	if (!an7552_npu_setup_enter(ctx))
+++		return -ESHUTDOWN;
+++	ret = __an7552_npu_txfree_setup(ctx, band, base, count, regs, notify, context);
+++	an7552_npu_setup_exit(ctx);
+++	return ret;
+++}
++ EXPORT_SYMBOL_GPL(an7552_npu_txfree_setup);
++ 
++ void an7552_npu_txfree_write(struct an7552_npu *ctx, u32 band, u32 word,
++@@ -365,26 +432,36 @@ static void native_ppe_stop(struct an7552_npu *ctx)
++ 	void __iomem *q = ctx->regs + 0x36c0;
++ 	u32 value;
++ 	unsigned int i;
+++	bool failed = false;
++ 
++ 	if (!ctx->ppe_enabled)
++ 		return;
++ 	writel(3, q);
++-	if (readl_poll_timeout(q + 48, value, !value, 10, 100000))
++-		dev_warn(ctx->dev,
++-			 " PPE drain timed out; reserved buffers retained\n");
+++	if (readl_poll_timeout(q + 48, value, !value, 10, 100000)) {
+++		dev_err(ctx->dev, "PPE drain timed out; reserved buffers retained\n");
+++		failed = true;
+++	}
++ 	writel(readl(ctx->fe + 0xa04) & ~BIT(0), ctx->fe + 0xa04);
++ 	if (readl_poll_timeout(ctx->fe + 0xa04, value, !(value & BIT(1)), 10,
++ 			       100000)) {
++-		dev_err(ctx->dev, " PPE TX remains busy; retaining ring\n");
++-	} else {
++-		for (i = 0; i < 3; i++)
++-			writel(ctx->ppe_saved[i], ctx->fe + 0x800 + i * 4);
++-		writel(ctx->ppe_saved[5], ctx->fe + 0xa28);
++-		writel(ctx->ppe_saved[6], ctx->fe + 0xa2c);
++-		writel(readl(ctx->fe + 0xa04) & ~BIT(0), ctx->fe + 0xa04);
+++		dev_err(ctx->dev, "PPE TX remains busy; retaining ring\n");
+++		failed = true;
++ 	}
++ 	writel(0, q);
++-	readl_poll_timeout(q + 52, value, !value, 10, 100000);
+++	if (readl_poll_timeout(q + 52, value, !value, 10, 100000)) {
+++		dev_err(ctx->dev, "PPE firmware did not stop; retaining ring\n");
+++		failed = true;
+++	}
+++	if (failed) {
+++		/* Radio reset must not recycle tokens still owned by the PPE. */
+++		ctx->failed = true;
+++		return;
+++	}
+++	for (i = 0; i < 3; i++)
+++		writel(ctx->ppe_saved[i], ctx->fe + 0x800 + i * 4);
+++	writel(ctx->ppe_saved[5], ctx->fe + 0xa28);
+++	writel(ctx->ppe_saved[6], ctx->fe + 0xa2c);
+++	writel(readl(ctx->fe + 0xa04) & ~BIT(0), ctx->fe + 0xa04);
++ 	ctx->ppe_enabled = false;
++ }
++ 
++@@ -416,7 +493,7 @@ void an7552_npu_rro_irq_enable(struct an7552_npu *ctx)
++ }
++ EXPORT_SYMBOL_GPL(an7552_npu_rro_irq_enable);
++ 
++-int an7552_npu_rro_setup(struct an7552_npu *ctx, u32 base, u32 count, u32 data0,
+++static int __an7552_npu_rro_setup(struct an7552_npu *ctx, u32 base, u32 count, u32 data0,
++ 			 u32 data1, u32 regs0, u32 regs1, u32 emi,
++ 			 u32 capacity0, u32 capacity1, void (*notify)(void *),
++ 			 void *context)
++@@ -566,6 +643,23 @@ release:
++ 	iounmap(radio);
++ 	return ret;
++ }
+++
+++int an7552_npu_rro_setup(struct an7552_npu *ctx, u32 base, u32 count, u32 data0,
+++			 u32 data1, u32 regs0, u32 regs1, u32 emi,
+++			 u32 capacity0, u32 capacity1, void (*notify)(void *),
+++			 void *context)
+++{
+++	int ret;
+++
+++	if (!ctx)
+++		return 0;
+++	if (!an7552_npu_setup_enter(ctx))
+++		return -ESHUTDOWN;
+++	ret = __an7552_npu_rro_setup(ctx, base, count, data0, data1, regs0, regs1, emi,
+++				 capacity0, capacity1, notify, context);
+++	an7552_npu_setup_exit(ctx);
+++	return ret;
+++}
++ EXPORT_SYMBOL_GPL(an7552_npu_rro_setup);
++ 
++ u32 an7552_npu_rro_index(struct an7552_npu *ctx)
++@@ -788,7 +882,7 @@ void an7552_npu_tx_write(struct an7552_npu *ctx, unsigned int band, u32 offset,
++ }
++ EXPORT_SYMBOL_GPL(an7552_npu_tx_write);
++ 
++-void an7552_npu_tx_setup(struct an7552_npu *ctx, unsigned int band, u32 base,
+++static void __an7552_npu_tx_setup(struct an7552_npu *ctx, unsigned int band, u32 base,
++ 			 u32 count)
++ {
++ 	void __iomem *control, *registers, *ring;
++@@ -847,9 +941,22 @@ void an7552_npu_tx_setup(struct an7552_npu *ctx, unsigned int band, u32 base,
++ error:
++ 	ctx->queue_error = ret;
++ }
+++
+++void an7552_npu_tx_setup(struct an7552_npu *ctx, unsigned int band, u32 base,
+++			 u32 count)
+++{
+++	if (!ctx)
+++		return;
+++	if (!an7552_npu_setup_enter(ctx)) {
+++		ctx->queue_error = -ESHUTDOWN;
+++		return;
+++	}
+++	__an7552_npu_tx_setup(ctx, band, base, count);
+++	an7552_npu_setup_exit(ctx);
+++}
++ EXPORT_SYMBOL_GPL(an7552_npu_tx_setup);
++ 
++-void an7552_npu_stop(struct an7552_npu *ctx)
+++static void __an7552_npu_stop(struct an7552_npu *ctx)
++ {
++ 	unsigned int i;
++ 	u32 value;
++@@ -876,6 +983,14 @@ void an7552_npu_stop(struct an7552_npu *ctx)
++ 	}
++ 	ctx->radio_lost = false;
++ }
+++
+++void an7552_npu_stop(struct an7552_npu *ctx)
+++{
+++	if (!ctx || !an7552_npu_setup_enter(ctx))
+++		return;
+++	__an7552_npu_stop(ctx);
+++	an7552_npu_setup_exit(ctx);
+++}
++ EXPORT_SYMBOL_GPL(an7552_npu_stop);
++ 
++ /* Call before an7552_npu_stop() when the radio is being reset: the stop then
++@@ -963,15 +1078,16 @@ bool an7552_npu_forward_path(struct an7552_npu *ctx, u32 band, u32 bss,
++ }
++ EXPORT_SYMBOL_GPL(an7552_npu_forward_path);
++ 
++-static void halt_cores(struct an7552_npu *ctx)
+++static int halt_cores(struct an7552_npu *ctx)
++ {
+++	int ret = 0;
++ 	u32 value;
++ 	unsigned int i;
++ 
++ 	/* Drain RISC-V bus accesses before stopping the cluster. Otherwise a
++ 	 * later CPU access to the local SRAM can stall the interconnect.
++ 	 */
++-	if (ctx->running && !ctx->failed) {
+++	if (ctx->running || ctx->cores_started) {
++ 		writel(1, ctx->regs + 0x3000 + AN7552_PARK_CONTROL);
++ 		for (i = 0; i < AN7552_CORES; i++) {
++ 			if (readl_poll_timeout(ctx->regs + 0x3000 +
++@@ -980,6 +1096,7 @@ static void halt_cores(struct an7552_npu *ctx)
++ 					       value == AN7552_PARK_MAGIC, 100,
++ 					       100000)) {
++ 				ctx->failed = true;
+++				ret = -ETIMEDOUT;
++ 				dev_err(ctx->dev,
++ 					"core %u did not acknowledge shutdown\n",
++ 					i);
++@@ -990,7 +1107,40 @@ static void halt_cores(struct an7552_npu *ctx)
++ 	writel(0x300, ctx->regs + BOOT_CONFIG);
++ 	writel(2, ctx->regs + BOOT_TRIGGER);
++ 	usleep_range(1000, 2000);
+++	if (!ret) {
+++		ctx->cores_started = false;
+++		ctx->running = false;
+++	}
+++	return ret;
+++}
+++
+++static void __an7552_npu_require_quiescent(struct an7552_npu *ctx)
+++{
+++	if (!ctx || (!ctx->running && !ctx->cores_started))
+++		return;
+++	__an7552_npu_stop(ctx);
+++	if (!ctx->failed && !ctx->tdma_enabled && !ctx->ppe_enabled && !halt_cores(ctx))
+++		return;
+++	/* A timed restart could enter the bootloader while a bus owner lives. */
+++	WRITE_ONCE(panic_timeout, 0);
+++	panic("AN7552 DMA ownership unresolved during teardown; power cycle required");
+++}
+++
+++void an7552_npu_require_quiescent(struct an7552_npu *ctx)
+++{
+++	if (!ctx)
+++		return;
+++	if (!an7552_npu_setup_enter(ctx)) {
+++		/* A terminal shutdown owns the proof. Do not let a concurrent
+++		 * destructor free DMA backing until it has actually completed.
+++		 */
+++		wait_event(ctx->setup_wait, smp_load_acquire(&ctx->shutdown_complete));
+++		return;
+++	}
+++	__an7552_npu_require_quiescent(ctx);
+++	an7552_npu_setup_exit(ctx);
++ }
+++EXPORT_SYMBOL_GPL(an7552_npu_require_quiescent);
++ 
++ static int boot_firmware(struct an7552_npu *ctx)
++ {
++@@ -1025,7 +1175,9 @@ static int boot_firmware(struct an7552_npu *ctx)
++ 		goto release;
++ 	}
++ 	dev_dbg(ctx->dev, "boot: firmware obtained, halting cores\n");
++-	halt_cores(ctx);
+++	ret = halt_cores(ctx);
+++	if (ret)
+++		goto release;
++ 	dev_dbg(ctx->dev, "boot: copying firmware\n");
++ 	memcpy_toio(ctx->ram, fw->data, fw->size);
++ 	dev_dbg(ctx->dev, "boot: clearing shared memory\n");
++@@ -1042,6 +1194,7 @@ static int boot_firmware(struct an7552_npu *ctx)
++ 		writel(CODE_BASE + entry, ctx->regs + BOOT_PC(i));
++ 	writel(3, ctx->regs + BOOT_CONFIG);
++ 	dev_dbg(ctx->dev, "boot: releasing cores\n");
+++	ctx->cores_started = true;
++ 	writel(1, ctx->regs + BOOT_TRIGGER);
++ 	for (i = 0; i < AN7552_CORES; i++) {
++ 		ret = readl_poll_timeout(ctx->regs + 0x3000 + i * AN7552_STRIDE,
++@@ -1205,6 +1358,10 @@ struct an7552_npu *an7552_npu_get(struct device *consumer)
++ 		goto unlock;
++ 	}
++ 	mutex_lock(&ctx->attach_lock);
+++	if (ctx->shutdown) {
+++		ret = -ESHUTDOWN;
+++		goto unlock_attach;
+++	}
++ 	if (ctx->attached) {
++ 		ret = -EBUSY;
++ 		goto unlock_attach;
++@@ -1230,7 +1387,6 @@ struct an7552_npu *an7552_npu_get(struct device *consumer)
++ 	ret = tdma_start(ctx);
++ 	if (ret) {
++ 		halt_cores(ctx);
++-		ctx->running = false;
++ 		goto release_module;
++ 	}
++ 	dev_dbg(ctx->dev, "TDMA ready\n");
++@@ -1254,9 +1410,7 @@ void an7552_npu_put(struct an7552_npu *ctx)
++ 	if (!ctx)
++ 		return;
++ 	mutex_lock(&ctx->attach_lock);
++-	an7552_npu_stop(ctx);
++-	halt_cores(ctx);
++-	ctx->running = false;
+++	an7552_npu_require_quiescent(ctx);
++ 	ctx->attached = false;
++ 	mutex_unlock(&ctx->attach_lock);
++ 	put_device(ctx->dev);
++@@ -1267,7 +1421,7 @@ EXPORT_SYMBOL_GPL(an7552_npu_put);
++ /* Queue memory belongs to mt76 and may only be replaced while quiesced.
++  * Keep station identities and replay counters across a radio DMA reset.
++  */
++-int an7552_npu_prepare(struct an7552_npu *ctx, bool full)
+++static int __an7552_npu_prepare(struct an7552_npu *ctx, bool full)
++ {
++ 	if (!ctx)
++ 		return 0;
++@@ -1283,9 +1437,22 @@ int an7552_npu_prepare(struct an7552_npu *ctx, bool full)
++ 	ctx->stopping = false;
++ 	return 0;
++ }
+++
+++int an7552_npu_prepare(struct an7552_npu *ctx, bool full)
+++{
+++	int ret;
+++
+++	if (!ctx)
+++		return 0;
+++	if (!an7552_npu_setup_enter(ctx))
+++		return -ESHUTDOWN;
+++	ret = __an7552_npu_prepare(ctx, full);
+++	an7552_npu_setup_exit(ctx);
+++	return ret;
+++}
++ EXPORT_SYMBOL_GPL(an7552_npu_prepare);
++ 
++-int an7552_npu_queues_start(struct an7552_npu *ctx)
+++static int __an7552_npu_queues_start(struct an7552_npu *ctx)
++ {
++ 	unsigned int band;
++ 	int ret;
++@@ -1297,11 +1464,11 @@ int an7552_npu_queues_start(struct an7552_npu *ctx)
++ 	ctx->defer_queues = false;
++ 	for (band = 0; band < 2; band++) {
++ 		if (ctx->tx_count[band])
++-			an7552_npu_tx_setup(ctx, band, ctx->tx_base[band],
+++			__an7552_npu_tx_setup(ctx, band, ctx->tx_base[band],
++ 					    ctx->tx_count[band]);
++ 		if (!ctx->txfree_config[band].count)
++ 			continue;
++-		ret = an7552_npu_txfree_setup(ctx, band,
+++		ret = __an7552_npu_txfree_setup(ctx, band,
++ 					      ctx->txfree_config[band].base,
++ 					      ctx->txfree_config[band].count,
++ 					      ctx->txfree_config[band].regs,
++@@ -1312,9 +1479,22 @@ int an7552_npu_queues_start(struct an7552_npu *ctx)
++ 	}
++ 	return ctx->queue_error;
++ }
+++
+++int an7552_npu_queues_start(struct an7552_npu *ctx)
+++{
+++	int ret;
+++
+++	if (!ctx)
+++		return 0;
+++	if (!an7552_npu_setup_enter(ctx))
+++		return -ESHUTDOWN;
+++	ret = __an7552_npu_queues_start(ctx);
+++	an7552_npu_setup_exit(ctx);
+++	return ret;
+++}
++ EXPORT_SYMBOL_GPL(an7552_npu_queues_start);
++ 
++-int an7552_npu_start(struct an7552_npu *ctx)
+++static int __an7552_npu_start(struct an7552_npu *ctx)
++ {
++ 	if (!ctx)
++ 		return 0;
++@@ -1324,6 +1504,19 @@ int an7552_npu_start(struct an7552_npu *ctx)
++ 		return ctx->queue_error;
++ 	return ctx->tdma_enabled ? 0 : tdma_start(ctx);
++ }
+++
+++int an7552_npu_start(struct an7552_npu *ctx)
+++{
+++	int ret;
+++
+++	if (!ctx)
+++		return 0;
+++	if (!an7552_npu_setup_enter(ctx))
+++		return -ESHUTDOWN;
+++	ret = __an7552_npu_start(ctx);
+++	an7552_npu_setup_exit(ctx);
+++	return ret;
+++}
++ EXPORT_SYMBOL_GPL(an7552_npu_start);
++ 
++ static int an7552_npu_debug_show(struct seq_file *seq, void *unused)
++@@ -1369,6 +1562,8 @@ static int an7552_npu_probe(struct platform_device *pdev)
++ 		return -ENOMEM;
++ 	ctx->dev = dev;
++ 	mutex_init(&ctx->attach_lock);
+++	spin_lock_init(&ctx->setup_lock);
+++	init_waitqueue_head(&ctx->setup_wait);
++ 	spin_lock_init(&ctx->station_lock);
++ 	spin_lock_init(&ctx->pn_lock);
++ 	ctx->regs = devm_platform_ioremap_resource(pdev, 0);
++@@ -1418,24 +1613,31 @@ static void an7552_npu_remove(struct platform_device *pdev)
++ 	struct an7552_npu *ctx = platform_get_drvdata(pdev);
++ 
++ 	debugfs_remove_recursive(ctx->debugfs);
++-	an7552_npu_stop(ctx);
++-	if (ctx->running)
++-		halt_cores(ctx);
+++	an7552_npu_require_quiescent(ctx);
++ }
++ 
++ /* A warm reboot does not reset the NPU or TDMA. Stop both so they cannot
++  * write into RAM while the bootloader loads the next image.
++  */
++-static void an7552_npu_shutdown(struct platform_device *pdev)
+++void an7552_npu_shutdown(struct an7552_npu *ctx)
++ {
++-	struct an7552_npu *ctx = platform_get_drvdata(pdev);
++-
++ 	if (!ctx)
++ 		return;
++-	if (ctx->tdma_enabled)
++-		writel(readl(ctx->fe + 0xa04) & ~BIT(2), ctx->fe + 0xa04);
++-	if (ctx->running)
++-		halt_cores(ctx);
+++	mutex_lock(&ctx->attach_lock);
+++	if (!ctx->shutdown_complete) {
+++		an7552_npu_close_setup(ctx);
+++		__an7552_npu_require_quiescent(ctx);
+++		WRITE_ONCE(ctx->running, false);
+++		smp_store_release(&ctx->shutdown_complete, true);
+++		wake_up_all(&ctx->setup_wait);
+++	}
+++	mutex_unlock(&ctx->attach_lock);
+++}
+++EXPORT_SYMBOL_GPL(an7552_npu_shutdown);
+++
+++static void an7552_npu_shutdown_device(struct platform_device *pdev)
+++{
+++	an7552_npu_shutdown(platform_get_drvdata(pdev));
++ }
++ 
++ static const struct of_device_id an7552_npu_match[] = {
++@@ -1447,7 +1649,7 @@ MODULE_DEVICE_TABLE(of, an7552_npu_match);
++ static struct platform_driver an7552_npu_driver = {
++ 	.probe = an7552_npu_probe,
++ 	.remove = an7552_npu_remove,
++-	.shutdown = an7552_npu_shutdown,
+++	.shutdown = an7552_npu_shutdown_device,
++ 	.driver = {
++ 		.name = "an7552-npu",
++ 		.of_match_table = an7552_npu_match,
++diff --git a/include/linux/soc/airoha/an7552_npu.h b/include/linux/soc/airoha/an7552_npu.h
++index 5db7304..cc82419 100755
++--- a/include/linux/soc/airoha/an7552_npu.h
+++++ b/include/linux/soc/airoha/an7552_npu.h
++@@ -39,6 +39,8 @@ void an7552_npu_tx_write(struct an7552_npu *ctx, unsigned int band, u32 offset,
++ void an7552_npu_tx_setup(struct an7552_npu *ctx, unsigned int band, u32 base,
++ 			 u32 count);
++ void an7552_npu_stop(struct an7552_npu *ctx);
+++void an7552_npu_shutdown(struct an7552_npu *ctx);
+++void an7552_npu_require_quiescent(struct an7552_npu *ctx);
++ void an7552_npu_radio_lost(struct an7552_npu *ctx);
++ int an7552_npu_prepare(struct an7552_npu *ctx, bool full);
++ int an7552_npu_queues_start(struct an7552_npu *ctx);
++@@ -181,6 +183,14 @@ static inline void an7552_npu_stop(struct an7552_npu *ctx)
++ {
++ }
++ 
+++static inline void an7552_npu_shutdown(struct an7552_npu *ctx)
+++{
+++}
+++
+++static inline void an7552_npu_require_quiescent(struct an7552_npu *ctx)
+++{
+++}
+++
++ static inline void an7552_npu_radio_lost(struct an7552_npu *ctx)
++ {
++ }
+diff --git a/target/linux/airoha/patches-6.18/997-pinctrl-airoha-use-upstream-an7563.patch b/target/linux/airoha/patches-6.18/997-pinctrl-airoha-use-upstream-an7563.patch
+new file mode 100644
+index 0000000000000000000000000000000000000000..eec8d3ad87e2b6f95dfb3dd582671ca353aaf1c1
+--- /dev/null
++++ b/target/linux/airoha/patches-6.18/997-pinctrl-airoha-use-upstream-an7563.patch
+@@ -0,0 +1,2069 @@
++Subject: [PATCH] pinctrl: airoha: use the upstream AN7563 driver
++
++Backport the AN7563 driver from 87b42c8b216923b813bd7d43624c340d74be4099
++and its binding from 59f044601839452570f1a315b15ad04757637469. Use the
++driver as of 44993896813659d9adc8c0a0ba3986bdbda748ab so its match data
++still supplies the IRQ pin count expected by the shared pinctrl driver.
++
++Retain the existing I2C mux name on the AN7563 pads 30 and 31. The board
++uses the controller's default I2C pad function and needs no I2C mux write.
++Describe that mux and GPIO hogs in the binding so the board can keep its
++GPIO6 Wi-Fi enable hog.
++
++--- a/Documentation/devicetree/bindings/pinctrl/airoha,an7563-pinctrl.yaml
+++++ b/Documentation/devicetree/bindings/pinctrl/airoha,an7563-pinctrl.yaml
++@@ -1,79 +1,361 @@
++-# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+++# SPDX-License-Identifier: (GPL-2.0 OR BSD-2-Clause)
++ %YAML 1.2
++ ---
++ $id: http://devicetree.org/schemas/pinctrl/airoha,an7563-pinctrl.yaml#
++ $schema: http://devicetree.org/meta-schemas/core.yaml#
++ 
++-title: Airoha AN7563 pin controller
+++title: Airoha AN7563 Pin Controller
++ 
++ maintainers:
++-  - Iscle <albertiscle9@gmail.com>
+++  - Lorenzo Bianconi <lorenzo@kernel.org>
++ 
++-allOf:
++-  - $ref: pinctrl.yaml#
+++description:
+++  The Airoha's AN7563 Pin controller is used to control SoC pins.
++ 
++ properties:
++   compatible:
++     const: airoha,an7563-pinctrl
+++
++   interrupts:
++     maxItems: 1
+++
++   gpio-controller: true
+++
++   '#gpio-cells':
++     const: 2
+++
++   gpio-ranges:
++     maxItems: 1
+++
++   interrupt-controller: true
+++
++   '#interrupt-cells':
++     const: 2
++ 
+++allOf:
+++  - $ref: pinctrl.yaml#
+++
+++required:
+++  - compatible
+++  - interrupts
+++  - gpio-controller
+++  - "#gpio-cells"
+++  - interrupt-controller
+++  - "#interrupt-cells"
+++
++ patternProperties:
++   '-hog$':
++     type: object
++     $ref: /schemas/gpio/gpio-hog.yaml#
++   '-pins$':
++     type: object
++-    additionalProperties: false
+++
++     patternProperties:
++       '^mux(-|$)':
++         type: object
++-        $ref: pinmux-node.yaml#
++-        additionalProperties: false
+++
+++        description:
+++          pinmux configuration nodes.
+++
+++        $ref: /schemas/pinctrl/pinmux-node.yaml
+++
++         properties:
++           function:
++-            enum: [pon, tod_1pps, sipo, mdio, uart, i2c, jtag, pcm, spi,
++-                   pcm_spi, i2s, emmc, pnand, pcie_reset, pwm, phy1_led0,
++-                   phy2_led0, phy3_led0, phy4_led0, phy1_led1, phy2_led1,
++-                   phy3_led1, phy4_led1]
+++            description:
+++              A string containing the name of the function to mux to the group.
+++            enum: [i2c, pon, sipo, mdio, uart, jtag, pcm, spi, pnand, gpio,
+++                   pcie_reset, pwm, phy1_led0, phy2_led0, phy3_led0,
+++                   phy4_led0, phy1_led1, phy2_led1, phy3_led1, phy4_led1]
+++
++           groups:
++-            $ref: /schemas/types.yaml#/definitions/string-array
++-        required: [function, groups]
+++            description:
+++              An array of strings. Each string contains the name of a group.
+++
+++        required:
+++          - function
+++          - groups
+++
+++        allOf:
+++          - if:
+++              properties:
+++                function:
+++                  const: i2c
+++            then:
+++              properties:
+++                groups:
+++                  enum: [i2c]
+++          - if:
+++              properties:
+++                function:
+++                  const: pon
+++            then:
+++              properties:
+++                groups:
+++                  enum: [pon]
+++          - if:
+++              properties:
+++                function:
+++                  const: sipo
+++            then:
+++              properties:
+++                groups:
+++                  enum: [sipo, sipo_rclk]
+++          - if:
+++              properties:
+++                function:
+++                  const: mdio
+++            then:
+++              properties:
+++                groups:
+++                  enum: [mdio]
+++          - if:
+++              properties:
+++                function:
+++                  const: uart
+++            then:
+++              properties:
+++                groups:
+++                  items:
+++                    enum: [hsuart, hsuart_cts_rts]
+++                  maxItems: 2
+++          - if:
+++              properties:
+++                function:
+++                  const: jtag
+++            then:
+++              properties:
+++                groups:
+++                  enum: [jtag_udi, jtag_dfd]
+++          - if:
+++              properties:
+++                function:
+++                  const: pcm
+++            then:
+++              properties:
+++                groups:
+++                  enum: [pcm1, pcm2]
+++          - if:
+++              properties:
+++                function:
+++                  const: spi
+++            then:
+++              properties:
+++                groups:
+++                  items:
+++                    enum: [spi_quad, spi_cs1]
+++                  maxItems: 2
+++          - if:
+++              properties:
+++                function:
+++                  const: pnand
+++            then:
+++              properties:
+++                groups:
+++                  enum: [pnand]
+++          - if:
+++              properties:
+++                function:
+++                  const: gpio
+++            then:
+++              properties:
+++                groups:
+++                  enum: [gpio28, gpio29, gpio30, gpio31, gpio32,
+++                         gpio33, gpio34, gpio35, gpio36, gpio37]
+++          - if:
+++              properties:
+++                function:
+++                  const: pcie_reset
+++            then:
+++              properties:
+++                groups:
+++                  enum: [pcie_reset0, pcie_reset1]
+++          - if:
+++              properties:
+++                function:
+++                  const: pwm
+++            then:
+++              properties:
+++                groups:
+++                  enum: [gpio0, gpio1, gpio2, gpio3, gpio4, gpio5, gpio6,
+++                         gpio7, gpio8, gpio9, gpio10, gpio11, gpio12, gpio13,
+++                         gpio14, gpio15, gpio16, gpio17, gpio18, gpio19,
+++                         gpio20, gpio21, gpio22, gpio23, gpio24, gpio25,
+++                         gpio26, gpio27, gpio28, gpio29, gpio30, gpio31,
+++                         gpio36, gpio37]
+++          - if:
+++              properties:
+++                function:
+++                  const: phy1_led0
+++            then:
+++              properties:
+++                groups:
+++                  enum: [gpio8, gpio9, gpio10, gpio11]
+++          - if:
+++              properties:
+++                function:
+++                  const: phy2_led0
+++            then:
+++              properties:
+++                groups:
+++                  enum: [gpio8, gpio9, gpio10, gpio11]
+++          - if:
+++              properties:
+++                function:
+++                  const: phy3_led0
+++            then:
+++              properties:
+++                groups:
+++                  enum: [gpio8, gpio9, gpio10, gpio11]
+++          - if:
+++              properties:
+++                function:
+++                  const: phy4_led0
+++            then:
+++              properties:
+++                groups:
+++                  enum: [gpio8, gpio9, gpio10, gpio11]
+++          - if:
+++              properties:
+++                function:
+++                  const: phy1_led1
+++            then:
+++              properties:
+++                groups:
+++                  enum: [gpio4, gpio5, gpio6, gpio7]
+++          - if:
+++              properties:
+++                function:
+++                  const: phy2_led1
+++            then:
+++              properties:
+++                groups:
+++                  enum: [gpio4, gpio5, gpio6, gpio7]
+++          - if:
+++              properties:
+++                function:
+++                  const: phy3_led1
+++            then:
+++              properties:
+++                groups:
+++                  enum: [gpio4, gpio5, gpio6, gpio7]
+++          - if:
+++              properties:
+++                function:
+++                  const: phy4_led1
+++            then:
+++              properties:
+++                groups:
+++                  enum: [gpio4, gpio5, gpio6, gpio7]
+++
+++        additionalProperties: false
+++
++       '^conf(-|$)':
++         type: object
++-        $ref: pincfg-node.yaml#
++-        unevaluatedProperties: false
+++
+++        description:
+++          pinconf configuration nodes.
+++
+++        $ref: /schemas/pinctrl/pincfg-node.yaml
+++
++         properties:
++           pins:
++-            $ref: /schemas/types.yaml#/definitions/string-array
+++            description:
+++              An array of strings. Each string contains the name of a pin.
++             items:
++-              pattern: '^gpio([0-9]|[1-3][0-9]|4[0-6])$'
+++              enum: [gpio0, gpio1, gpio2, gpio3, gpio4, gpio5, gpio6, gpio7,
+++                     gpio8, gpio9, gpio10, gpio11, gpio12, gpio13, gpio14,
+++                     gpio15, gpio16, gpio17, gpio18, gpio19, gpio20, gpio21,
+++                     gpio22, gpio23, gpio24, gpio25, gpio26, gpio27,
+++                     pcie_reset0, pcie_reset1, i2c_scl, i2c_sda, spi_clk,
+++                     spi_cs, spi_mosi, spi_miso, uart_txd, uart_rxd]
+++            minItems: 1
+++            maxItems: 38
+++
++           bias-disable: true
+++
++           bias-pull-up: true
+++
++           bias-pull-down: true
++-          drive-strength: true
+++
++           input-enable: true
++-          input-disable: true
+++
++           output-enable: true
++-          output-disable: true
++-          output-high: true
+++
++           output-low: true
++-        required: [pins]
++ 
++-required:
++-  - compatible
++-  - interrupts
++-  - gpio-controller
++-  - '#gpio-cells'
++-  - interrupt-controller
++-  - '#interrupt-cells'
+++          output-high: true
+++
+++          drive-open-drain: true
+++
+++          drive-strength:
+++            description:
+++              Selects the drive strength for MIO pins, in mA.
+++            enum: [2, 4, 6, 8]
+++
+++        required:
+++          - pins
+++
+++        additionalProperties: false
+++
+++    additionalProperties: false
++ 
++ additionalProperties: false
+++
+++examples:
+++  - |
+++    #include <dt-bindings/interrupt-controller/arm-gic.h>
+++
+++    pinctrl {
+++      compatible = "airoha,an7563-pinctrl";
+++
+++      interrupt-parent = <&gic>;
+++      interrupts = <GIC_SPI 26 IRQ_TYPE_LEVEL_HIGH>;
+++
+++      gpio-controller;
+++      #gpio-cells = <2>;
+++
+++      interrupt-controller;
+++      #interrupt-cells = <2>;
+++
+++      gpio-ranges = <&pinctrl 0 0 38>;
+++
+++      pcie1-rst-pins {
+++        conf {
+++          pins = "pcie_reset1";
+++          drive-open-drain = <1>;
+++        };
+++      };
+++
+++      pwm-pins {
+++        mux {
+++          function = "pwm";
+++          groups = "gpio18";
+++        };
+++      };
+++
+++      spi-pins {
+++        mux {
+++          function = "spi";
+++          groups = "spi_quad", "spi_cs1";
+++        };
+++      };
+++
+++      hsuart-pins {
+++        mux {
+++          function = "uart";
+++          groups = "hsuart", "hsuart_cts_rts";
+++        };
+++      };
+++
+++      mdio-pins {
+++        mux {
+++          function = "mdio";
+++          groups = "mdio";
+++        };
+++
+++        conf {
+++          pins = "gpio2";
+++          output-enable;
+++        };
+++      };
+++    };
++--- a/drivers/pinctrl/airoha/pinctrl-an7563.c
+++++ b/drivers/pinctrl/airoha/pinctrl-an7563.c
++@@ -1,12 +1,30 @@
++ // SPDX-License-Identifier: GPL-2.0-only
++-/* AN7563 pin data by Ray Liu <ray.xy.liu@gmail.com>.
++- * Based on the Airoha driver by Lorenzo Bianconi, Benjamin Larsson and Markus Gothe.
+++/*
+++ * AN7563 SoC pinctrl data for the Airoha pinctrl driver (pinctrl-airoha.c).
+++ *
+++ * Sources: AN7563 Programming Guide chapter 2 (CHIP SCU, base 0x1fa20000),
+++ * chapter 17 (GPIO controller, base 0x1fbf0200) and AN7563PT datasheet
+++ * chapter 4.3 (pin sharing scheme).
+++ *
+++ * Pin numbering follows the GPIO line numbering of the SoC:
+++ *   pins  0-27 -> GPIO0-GPIO27 (dedicated GPIO pads)
+++ *   pins 28/29 -> PCIE_RESET0/PCIE_RESET1 pads (GPIO28/GPIO29)
+++ *   pins 30/31 -> I2C_SCL/I2C_SDA pads (GPIO30/GPIO31)
+++ *   pins 32-35 -> SPI_CLK/SPI_CS/SPI_MOSI/SPI_MISO pads (GPIO32-GPIO35)
+++ *   pins 36/37 -> UART_TXD/UART_RXD pads (GPIO36/GPIO37)
+++ *
+++ * Definitions marked "shared" are identical to the ones already present in
+++ * pinctrl-airoha.c (EN7581/AN7583) and must be dropped when this data is
+++ * merged there.
++  */
+++
++ #include "airoha-common.h"
++ 
+++/*
+++ * shared - named RG_SW_TOD_1PPS_MODE on AN7563. Only the LAN LED mode
+++ * bits and GSW_TOD_1PPS exist on AN7563 (no 2nd I2C, I2S or PON 1PPS).
+++ */
++ #define REG_GPIO_2ND_I2C_MODE			0x0214
++-#define GPIO_MDC_IO_MASTER_MODE_MODE		BIT(14)
++-#define GPIO_I2S_MODE_MASK			BIT(12)
++ #define GPIO_LAN3_LED1_MODE_MASK		BIT(10)
++ #define GPIO_LAN3_LED0_MODE_MASK		BIT(9)
++ #define GPIO_LAN2_LED1_MODE_MASK		BIT(8)
++@@ -15,12 +33,13 @@
++ #define GPIO_LAN1_LED0_MODE_MASK		BIT(5)
++ #define GPIO_LAN0_LED1_MODE_MASK		BIT(4)
++ #define GPIO_LAN0_LED0_MODE_MASK		BIT(3)
++-#define GPIO_2ND_I2C_MODE_MASK			BIT(0)
+++#define GSW_TOD_1PPS_MODE_MASK			BIT(1)
+++
+++/* shared */
++ #define REG_GPIO_SPI_CS1_MODE			0x0218
++ #define GPIO_PCM_SPI_CS4_MODE_MASK		BIT(21)
++ #define GPIO_PCM_SPI_CS3_MODE_MASK		BIT(20)
++-#define GPIO_PCM_SPI_CS2_MODE_P156_MASK		BIT(19)
++-#define GPIO_PCM_SPI_CS2_MODE_P128_MASK		BIT(18)
+++#define GPIO_PCM_SPI_CS2_MODE_MASK		BIT(18)
++ #define GPIO_PCM_SPI_CS1_MODE_MASK		BIT(17)
++ #define GPIO_PCM_SPI_MODE_MASK			BIT(16)
++ #define GPIO_PCM2_MODE_MASK			BIT(13)
++@@ -32,45 +51,61 @@
++ #define GPIO_SPI_CS3_MODE_MASK			BIT(2)
++ #define GPIO_SPI_CS2_MODE_MASK			BIT(1)
++ #define GPIO_SPI_CS1_MODE_MASK			BIT(0)
+++
++ #define REG_GPIO_PON_MODE			0x021c
++-#define AN7563_UART_RXD_GPIO_MODE_MASK		BIT(22)
++-#define AN7563_UART_TXD_GPIO_MODE_MASK		BIT(21)
++-#define AN7563_SPI_MISO_GPIO_MODE_MASK		BIT(20)
++-#define AN7563_SPI_MOSI_GPIO_MODE_MASK		BIT(19)
++-#define AN7563_SPI_CS_GPIO_MODE_MASK		BIT(18)
++-#define AN7563_SPI_CLK_GPIO_MODE_MASK		BIT(17)
++-#define AN7563_I2C_SDA_GPIO_MODE_MASK		BIT(16)
++-#define AN7563_I2C_SCL_GPIO_MODE_MASK		BIT(15)
+++/*
+++ * AN7563 specific: route the standalone pads to their GPIO function.
+++ * 0: pad keeps its base function, 1: pad is GPIO<n>.
+++ */
+++#define UART_RXD_GPIO_MODE_MASK			BIT(22)	/* GPIO37 */
+++#define UART_TXD_GPIO_MODE_MASK			BIT(21)	/* GPIO36 */
+++#define SPI_MISO_GPIO_MODE_MASK			BIT(20)	/* GPIO35 */
+++#define SPI_MOSI_GPIO_MODE_MASK			BIT(19)	/* GPIO34 */
+++#define SPI_CS_GPIO_MODE_MASK			BIT(18)	/* GPIO33 */
+++#define SPI_CLK_GPIO_MODE_MASK			BIT(17)	/* GPIO32 */
+++#define I2C_SDA_GPIO_MODE_MASK			BIT(16)	/* GPIO31 */
+++#define I2C_SCL_GPIO_MODE_MASK			BIT(15)	/* GPIO30 */
+++/* shared */
++ #define GPIO_PARALLEL_NAND_MODE_MASK		BIT(14)
++ #define GPIO_SGMII_MDIO_MODE_MASK		BIT(13)
++-#define GPIO_PCIE_RESET2_MASK			BIT(12)
++ #define SIPO_RCLK_MODE_MASK			BIT(11)
++-#define GPIO_PCIE_RESET1_MASK			BIT(10)
++-#define GPIO_PCIE_RESET0_MASK			BIT(9)
++-#define GPIO_UART5_MODE_MASK			BIT(8)
++-#define GPIO_UART4_MODE_MASK			BIT(7)
+++/*
+++ * Note: on AN7563 GPIO_PCIE_RESET{0,1} select the GPIO function of the
+++ * PCIE_RESET pads (0: PCIe reset, 1: GPIO28/GPIO29).
+++ */
+++#define GPIO_PCIE_RESET1_MASK			BIT(10)	/* GPIO29 */
+++#define GPIO_PCIE_RESET0_MASK			BIT(9)	/* GPIO28 */
++ #define GPIO_HSUART_CTS_RTS_MODE_MASK		BIT(6)
++ #define GPIO_HSUART_MODE_MASK			BIT(5)
++-#define GPIO_UART2_CTS_RTS_MODE_MASK		BIT(4)
++-#define GPIO_UART2_MODE_MASK			BIT(3)
++ #define GPIO_SIPO_MODE_MASK			BIT(2)
++-#define GPIO_EMMC_MODE_MASK			BIT(1)
++ #define GPIO_PON_MODE_MASK			BIT(0)
+++
+++/* shared */
++ #define REG_NPU_UART_EN				0x0224
++ #define JTAG_UDI_EN_MASK			BIT(4)
++ #define JTAG_DFD_EN_MASK			BIT(3)
++-#define REG_FORCE_GPIO_EN			0x0228
++-#define FORCE_GPIO_EN(n)			BIT(n)
+++
+++/* LED MAP - shared */
++ #define REG_LAN_LED0_MAPPING			0x027c
++ #define REG_LAN_LED1_MAPPING			0x0280
+++
++ #define LAN3_LED_MAPPING_MASK			GENMASK(14, 12)
++ #define LAN3_PHY_LED_MAP(_n)			FIELD_PREP_CONST(LAN3_LED_MAPPING_MASK, (_n))
+++
++ #define LAN2_LED_MAPPING_MASK			GENMASK(10, 8)
++ #define LAN2_PHY_LED_MAP(_n)			FIELD_PREP_CONST(LAN2_LED_MAPPING_MASK, (_n))
+++
++ #define LAN1_LED_MAPPING_MASK			GENMASK(6, 4)
++ #define LAN1_PHY_LED_MAP(_n)			FIELD_PREP_CONST(LAN1_LED_MAPPING_MASK, (_n))
+++
++ #define LAN0_LED_MAPPING_MASK			GENMASK(2, 0)
++ #define LAN0_PHY_LED_MAP(_n)			FIELD_PREP_CONST(LAN0_LED_MAPPING_MASK, (_n))
+++
+++/*
+++ * CONF - shared.
+++ * The AN7563 standalone IO conf registers use the same bit layout as
+++ * EN7581 (UART1_TXD/RXD are named UART_TXD/RXD on AN7563).
+++ */
++ #define REG_I2C_SDA_E2				0x001c
++ #define SPI_MISO_E2_MASK			BIT(14)
++ #define SPI_MOSI_E2_MASK			BIT(13)
++@@ -82,6 +117,7 @@
++ #define UART1_TXD_E2_MASK			BIT(2)
++ #define I2C_SCL_E2_MASK				BIT(1)
++ #define I2C_SDA_E2_MASK				BIT(0)
+++
++ #define REG_I2C_SDA_E4				0x0020
++ #define SPI_MISO_E4_MASK			BIT(14)
++ #define SPI_MOSI_E4_MASK			BIT(13)
++@@ -93,8 +129,10 @@
++ #define UART1_TXD_E4_MASK			BIT(2)
++ #define I2C_SCL_E4_MASK				BIT(1)
++ #define I2C_SDA_E4_MASK				BIT(0)
+++
++ #define REG_GPIO_L_E2				0x0024
++ #define REG_GPIO_L_E4				0x0028
+++
++ #define REG_I2C_SDA_PU				0x0044
++ #define SPI_MISO_PU_MASK			BIT(14)
++ #define SPI_MOSI_PU_MASK			BIT(13)
++@@ -106,6 +144,7 @@
++ #define UART1_TXD_PU_MASK			BIT(2)
++ #define I2C_SCL_PU_MASK				BIT(1)
++ #define I2C_SDA_PU_MASK				BIT(0)
+++
++ #define REG_I2C_SDA_PD				0x0048
++ #define SPI_MISO_PD_MASK			BIT(14)
++ #define SPI_MOSI_PD_MASK			BIT(13)
++@@ -117,11 +156,21 @@
++ #define UART1_TXD_PD_MASK			BIT(2)
++ #define I2C_SCL_PD_MASK				BIT(1)
++ #define I2C_SDA_PD_MASK				BIT(0)
+++
++ #define REG_GPIO_L_PU				0x004c
++ #define REG_GPIO_L_PD				0x0050
+++
++ #define REG_PCIE_RESET_OD			0x018c
++ #define PCIE1_RESET_OD_MASK			BIT(1)
++ #define PCIE0_RESET_OD_MASK			BIT(0)
+++
+++/*
+++ * PWM MODE CONF - shared.
+++ * The AN7563 GPIO flash mode registers use the same layout as EN7581:
+++ * REG_GPIO_FLASH_MODE_CFG covers GPIO0-15, REG_GPIO_FLASH_MODE_CFG_EXT
+++ * covers GPIO16-31 (bits 0-15) and GPIO36+ (bits 16+). The SPI pads
+++ * (GPIO32-35) have no flash mode configuration bit.
+++ */
++ #define REG_GPIO_FLASH_MODE_CFG			0x0034
++ #define GPIO15_FLASH_MODE_CFG			BIT(15)
++ #define GPIO14_FLASH_MODE_CFG			BIT(14)
++@@ -139,17 +188,8 @@
++ #define GPIO2_FLASH_MODE_CFG			BIT(2)
++ #define GPIO1_FLASH_MODE_CFG			BIT(1)
++ #define GPIO0_FLASH_MODE_CFG			BIT(0)
+++
++ #define REG_GPIO_FLASH_MODE_CFG_EXT		0x0068
++-#define GPIO47_FLASH_MODE_CFG			BIT(27)
++-#define GPIO46_FLASH_MODE_CFG			BIT(26)
++-#define GPIO45_FLASH_MODE_CFG			BIT(25)
++-#define GPIO44_FLASH_MODE_CFG			BIT(24)
++-#define GPIO43_FLASH_MODE_CFG			BIT(23)
++-#define GPIO42_FLASH_MODE_CFG			BIT(22)
++-#define GPIO41_FLASH_MODE_CFG			BIT(21)
++-#define GPIO40_FLASH_MODE_CFG			BIT(20)
++-#define GPIO39_FLASH_MODE_CFG			BIT(19)
++-#define GPIO38_FLASH_MODE_CFG			BIT(18)
++ #define GPIO37_FLASH_MODE_CFG			BIT(17)
++ #define GPIO36_FLASH_MODE_CFG			BIT(16)
++ #define GPIO31_FLASH_MODE_CFG			BIT(15)
++@@ -168,42 +208,63 @@
++ #define GPIO18_FLASH_MODE_CFG			BIT(2)
++ #define GPIO17_FLASH_MODE_CFG			BIT(1)
++ #define GPIO16_FLASH_MODE_CFG			BIT(0)
++-#define AIROHA_PINCTRL_AN7563_GPIO(gpio, mux_val)	\
++-	{						\
++-		.name = (gpio),				\
++-		.regmap[0] = {				\
++-			AIROHA_FUNC_MUX,		\
++-			REG_GPIO_PON_MODE,		\
++-			(mux_val),			\
++-			(mux_val)			\
++-		},					\
++-		.regmap_size = 1,			\
+++
+++#define AIROHA_PINCTRL_GPIO(gpio, mux_val)			\
+++	{							\
+++		.name = (gpio),					\
+++		.regmap[0] = {					\
+++			AIROHA_FUNC_MUX,			\
+++			REG_GPIO_PON_MODE,			\
+++			(mux_val),				\
+++			(mux_val)				\
+++		},						\
+++		.regmap_size = 1,				\
++ 	}
++-#define AIROHA_PINCTRL_PWM(gpio, mux_val)		\
++-	{						\
++-		.name = (gpio),				\
++-		.regmap[0] = {				\
++-			AIROHA_FUNC_PWM_MUX,		\
++-			REG_GPIO_FLASH_MODE_CFG,	\
++-			(mux_val),			\
++-			(mux_val)			\
++-		},					\
++-		.regmap_size = 1,			\
++-	}						\
++-
++-#define AIROHA_PINCTRL_PWM_EXT(gpio, mux_val)		\
++-	{						\
++-		.name = (gpio),				\
++-		.regmap[0] = {				\
++-			AIROHA_FUNC_PWM_EXT_MUX,	\
++-			REG_GPIO_FLASH_MODE_CFG_EXT,	\
++-			(mux_val),			\
++-			(mux_val)			\
++-		},					\
++-		.regmap_size = 1,			\
++-	}						\
++ 
++-#define AIROHA_PINCTRL_PWM_EXT_MUX(gpio, mux_val, smux_val)	\
+++#define AIROHA_PINCTRL_GPIO_EXT(gpio, mux_val, smux_val)	\
+++	{							\
+++		.name = (gpio),					\
+++		.regmap[0] = {					\
+++			AIROHA_FUNC_PWM_EXT_MUX,		\
+++			REG_GPIO_FLASH_MODE_CFG_EXT,		\
+++			(mux_val),				\
+++			0					\
+++		},						\
+++		.regmap[1] = {					\
+++			AIROHA_FUNC_MUX,			\
+++			REG_GPIO_PON_MODE,			\
+++			(smux_val),				\
+++			(smux_val)				\
+++		},						\
+++		.regmap_size = 2,				\
+++	}
+++
+++/* PWM */
+++#define AIROHA_PINCTRL_PWM(gpio, mux_val)			\
+++	{							\
+++		.name = (gpio),					\
+++		.regmap[0] = {					\
+++			AIROHA_FUNC_PWM_MUX,			\
+++			REG_GPIO_FLASH_MODE_CFG,		\
+++			(mux_val),				\
+++			(mux_val)				\
+++		},						\
+++		.regmap_size = 1,				\
+++	}
+++
+++#define AIROHA_PINCTRL_PWM_EXT(gpio, mux_val)			\
+++	{							\
+++		.name = (gpio),					\
+++		.regmap[0] = {					\
+++			AIROHA_FUNC_PWM_EXT_MUX,		\
+++			REG_GPIO_FLASH_MODE_CFG_EXT,		\
+++			(mux_val),				\
+++			(mux_val)				\
+++		},						\
+++		.regmap_size = 1,				\
+++	}
+++
+++#define AIROHA_PINCTRL_PWM_EXT_SEC(gpio, mux_val, smux_val)	\
++ 	{							\
++ 		.name = (gpio),					\
++ 		.regmap[0] = {					\
++@@ -220,6 +281,7 @@
++ 		},						\
++ 		.regmap_size = 2,				\
++ 	}
+++
++ #define AIROHA_PINCTRL_PHY_LED0(gpio, mux_val, map_mask, map_val)	\
++ 	{								\
++ 		.name = (gpio),						\
++@@ -237,6 +299,7 @@
++ 		},							\
++ 		.regmap_size = 2,					\
++ 	}
+++
++ #define AIROHA_PINCTRL_PHY_LED1(gpio, mux_val, map_mask, map_val)	\
++ 	{								\
++ 		.name = (gpio),						\
++@@ -255,7 +318,7 @@
++ 		.regmap_size = 2,					\
++ 	}
++ 
++-static struct pinctrl_pin_desc an7563_pinctrl_pins[] = {
+++static const struct pinctrl_pin_desc pinctrl_pins[] = {
++ 	PINCTRL_PIN(0, "gpio0"),
++ 	PINCTRL_PIN(1, "gpio1"),
++ 	PINCTRL_PIN(2, "gpio2"),
++@@ -284,323 +347,186 @@
++ 	PINCTRL_PIN(25, "gpio25"),
++ 	PINCTRL_PIN(26, "gpio26"),
++ 	PINCTRL_PIN(27, "gpio27"),
++-	PINCTRL_PIN(28, "pcie_reset0"),
++-	PINCTRL_PIN(29, "pcie_reset1"),
++-	PINCTRL_PIN(30, "i2c_scl"),
++-	PINCTRL_PIN(31, "i2c_sda"),
++-	PINCTRL_PIN(32, "spi_clk"),
++-	PINCTRL_PIN(33, "spi_cs"),
++-	PINCTRL_PIN(34, "spi_mosi"),
++-	PINCTRL_PIN(35, "spi_miso"),
++-	PINCTRL_PIN(36, "uart_txd"),
++-	PINCTRL_PIN(37, "uart_rxd"),
++-};
++-
++-static const int an7563_pon_pins[] = { 14, 15, 16, 17, 18, 19 };
++-
++-static const int an7563_sipo_pins[] = { 20, 21 };
++-
++-static const int an7563_sipo_rclk_pins[] = { 20, 21, 26 };
++-
++-static const int an7563_mdio_pins[] = { 30, 31 };
++-
++-static const int an7563_hsuart_pins[] = { 16, 17 };
++-
++-static const int an7563_hsuart_cts_rts_pins[] = { 14, 15 };
++-
++-static const int an7563_i2c_pins[] = { 30, 31 };
++-
++-static const int an7563_jtag_udi_pins[] = { 7, 8, 9, 10, 11 };
++-
++-static const int an7563_jtag_dfd_pins[] = { 7, 8, 9, 10, 11 };
++-
++-static const int an7563_pcm1_pins[] = { 22, 23, 24, 25 };
++-
++-static const int an7563_pcm2_pins[] = { 1, 2, 3, 4 };
++-
++-static const int an7563_spi_pins[] = { 32, 33, 34, 35 };
++-
++-static const int an7563_spi_quad_pins[] = { 2, 3 };
++-
++-static const int an7563_spi_cs1_pins[] = { 4 };
++-
++-static const int an7563_pnand_pins[] = {
+++	PINCTRL_PIN(28, "pcie_reset0"),	/* GPIO28 */
+++	PINCTRL_PIN(29, "pcie_reset1"),	/* GPIO29 */
+++	PINCTRL_PIN(30, "i2c_scl"),	/* GPIO30 */
+++	PINCTRL_PIN(31, "i2c_sda"),	/* GPIO31 */
+++	PINCTRL_PIN(32, "spi_clk"),	/* GPIO32 */
+++	PINCTRL_PIN(33, "spi_cs"),	/* GPIO33 */
+++	PINCTRL_PIN(34, "spi_mosi"),	/* GPIO34 */
+++	PINCTRL_PIN(35, "spi_miso"),	/* GPIO35 */
+++	PINCTRL_PIN(36, "uart_txd"),	/* GPIO36 */
+++	PINCTRL_PIN(37, "uart_rxd"),	/* GPIO37 */
+++};
+++
+++static const int pon_pins[] = { 14, 15, 16, 17, 18, 19 };
+++static const int sipo_pins[] = { 20, 21 };
+++static const int sipo_rclk_pins[] = { 20, 21, 26 };
+++static const int mdio_pins[] = { 30, 31 };
+++static const int hsuart_pins[] = { 16, 17 };
+++static const int hsuart_cts_rts_pins[] = { 14, 15 };
+++static const int i2c_pins[] = { 30, 31 };
+++static const int jtag_udi_pins[] = { 7, 8, 9, 10, 11 };
+++static const int jtag_dfd_pins[] = { 7, 8, 9, 10, 11 };
+++static const int pcm1_pins[] = { 22, 23, 24, 25 };
+++static const int pcm2_pins[] = { 1, 2, 3, 4 };
+++static const int spi_pins[] = { 32, 33, 34, 35 };
+++static const int spi_quad_pins[] = { 2, 3 };
+++static const int spi_cs1_pins[] = { 4 };
+++static const int pnand_pins[] = {
++ 	1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 27, 32, 33, 34, 35
++ };
++-
++-static const int an7563_gpio0_pins[] = { 0 };
++-
++-static const int an7563_gpio1_pins[] = { 1 };
++-
++-static const int an7563_gpio2_pins[] = { 2 };
++-
++-static const int an7563_gpio3_pins[] = { 3 };
++-
++-static const int an7563_gpio4_pins[] = { 4 };
++-
++-static const int an7563_gpio5_pins[] = { 5 };
++-
++-static const int an7563_gpio6_pins[] = { 6 };
++-
++-static const int an7563_gpio7_pins[] = { 7 };
++-
++-static const int an7563_gpio8_pins[] = { 8 };
++-
++-static const int an7563_gpio9_pins[] = { 9 };
++-
++-static const int an7563_gpio10_pins[] = { 10 };
++-
++-static const int an7563_gpio11_pins[] = { 11 };
++-
++-static const int an7563_gpio12_pins[] = { 12 };
++-
++-static const int an7563_gpio13_pins[] = { 13 };
++-
++-static const int an7563_gpio14_pins[] = { 14 };
++-
++-static const int an7563_gpio15_pins[] = { 15 };
++-
++-static const int an7563_gpio16_pins[] = { 16 };
++-
++-static const int an7563_gpio17_pins[] = { 17 };
++-
++-static const int an7563_gpio18_pins[] = { 18 };
++-
++-static const int an7563_gpio19_pins[] = { 19 };
++-
++-static const int an7563_gpio20_pins[] = { 20 };
++-
++-static const int an7563_gpio21_pins[] = { 21 };
++-
++-static const int an7563_gpio22_pins[] = { 22 };
++-
++-static const int an7563_gpio23_pins[] = { 23 };
++-
++-static const int an7563_gpio24_pins[] = { 24 };
++-
++-static const int an7563_gpio25_pins[] = { 25 };
++-
++-static const int an7563_gpio26_pins[] = { 26 };
++-
++-static const int an7563_gpio27_pins[] = { 27 };
++-
++-static const int an7563_gpio28_pins[] = { 28 };
++-
++-static const int an7563_gpio29_pins[] = { 29 };
++-
++-static const int an7563_gpio30_pins[] = { 30 };
++-
++-static const int an7563_gpio31_pins[] = { 31 };
++-
++-static const int an7563_gpio32_pins[] = { 32 };
++-
++-static const int an7563_gpio33_pins[] = { 33 };
++-
++-static const int an7563_gpio34_pins[] = { 34 };
++-
++-static const int an7563_gpio35_pins[] = { 35 };
++-
++-static const int an7563_gpio36_pins[] = { 36 };
++-
++-static const int an7563_gpio37_pins[] = { 37 };
++-
++-static const int an7563_pcie_reset0_pins[] = { 28 };
++-
++-static const int an7563_pcie_reset1_pins[] = { 29 };
++-
++-static const struct pingroup an7563_pinctrl_groups[] = {
++-	PINCTRL_PIN_GROUP("pon", an7563_pon),
++-	PINCTRL_PIN_GROUP("sipo", an7563_sipo),
++-	PINCTRL_PIN_GROUP("sipo_rclk", an7563_sipo_rclk),
++-	PINCTRL_PIN_GROUP("mdio", an7563_mdio),
++-	PINCTRL_PIN_GROUP("hsuart", an7563_hsuart),
++-	PINCTRL_PIN_GROUP("hsuart_cts_rts", an7563_hsuart_cts_rts),
++-	PINCTRL_PIN_GROUP("i2c", an7563_i2c),
++-	PINCTRL_PIN_GROUP("jtag_udi", an7563_jtag_udi),
++-	PINCTRL_PIN_GROUP("jtag_dfd", an7563_jtag_dfd),
++-	PINCTRL_PIN_GROUP("pcm1", an7563_pcm1),
++-	PINCTRL_PIN_GROUP("pcm2", an7563_pcm2),
++-	PINCTRL_PIN_GROUP("spi", an7563_spi),
++-	PINCTRL_PIN_GROUP("spi_quad", an7563_spi_quad),
++-	PINCTRL_PIN_GROUP("spi_cs1", an7563_spi_cs1),
++-	PINCTRL_PIN_GROUP("pnand", an7563_pnand),
++-	PINCTRL_PIN_GROUP("gpio0", an7563_gpio0),
++-	PINCTRL_PIN_GROUP("gpio1", an7563_gpio1),
++-	PINCTRL_PIN_GROUP("gpio2", an7563_gpio2),
++-	PINCTRL_PIN_GROUP("gpio3", an7563_gpio3),
++-	PINCTRL_PIN_GROUP("gpio4", an7563_gpio4),
++-	PINCTRL_PIN_GROUP("gpio5", an7563_gpio5),
++-	PINCTRL_PIN_GROUP("gpio6", an7563_gpio6),
++-	PINCTRL_PIN_GROUP("gpio7", an7563_gpio7),
++-	PINCTRL_PIN_GROUP("gpio8", an7563_gpio8),
++-	PINCTRL_PIN_GROUP("gpio9", an7563_gpio9),
++-	PINCTRL_PIN_GROUP("gpio10", an7563_gpio10),
++-	PINCTRL_PIN_GROUP("gpio11", an7563_gpio11),
++-	PINCTRL_PIN_GROUP("gpio12", an7563_gpio12),
++-	PINCTRL_PIN_GROUP("gpio13", an7563_gpio13),
++-	PINCTRL_PIN_GROUP("gpio14", an7563_gpio14),
++-	PINCTRL_PIN_GROUP("gpio15", an7563_gpio15),
++-	PINCTRL_PIN_GROUP("gpio16", an7563_gpio16),
++-	PINCTRL_PIN_GROUP("gpio17", an7563_gpio17),
++-	PINCTRL_PIN_GROUP("gpio18", an7563_gpio18),
++-	PINCTRL_PIN_GROUP("gpio19", an7563_gpio19),
++-	PINCTRL_PIN_GROUP("gpio20", an7563_gpio20),
++-	PINCTRL_PIN_GROUP("gpio21", an7563_gpio21),
++-	PINCTRL_PIN_GROUP("gpio22", an7563_gpio22),
++-	PINCTRL_PIN_GROUP("gpio23", an7563_gpio23),
++-	PINCTRL_PIN_GROUP("gpio24", an7563_gpio24),
++-	PINCTRL_PIN_GROUP("gpio25", an7563_gpio25),
++-	PINCTRL_PIN_GROUP("gpio26", an7563_gpio26),
++-	PINCTRL_PIN_GROUP("gpio27", an7563_gpio27),
++-	PINCTRL_PIN_GROUP("gpio28", an7563_gpio28),
++-	PINCTRL_PIN_GROUP("gpio29", an7563_gpio29),
++-	PINCTRL_PIN_GROUP("gpio30", an7563_gpio30),
++-	PINCTRL_PIN_GROUP("gpio31", an7563_gpio31),
++-	PINCTRL_PIN_GROUP("gpio32", an7563_gpio32),
++-	PINCTRL_PIN_GROUP("gpio33", an7563_gpio33),
++-	PINCTRL_PIN_GROUP("gpio34", an7563_gpio34),
++-	PINCTRL_PIN_GROUP("gpio35", an7563_gpio35),
++-	PINCTRL_PIN_GROUP("gpio36", an7563_gpio36),
++-	PINCTRL_PIN_GROUP("gpio37", an7563_gpio37),
++-	PINCTRL_PIN_GROUP("pcie_reset0", an7563_pcie_reset0),
++-	PINCTRL_PIN_GROUP("pcie_reset1", an7563_pcie_reset1),
+++static const int gpio0_pins[] = { 0 };
+++static const int gpio1_pins[] = { 1 };
+++static const int gpio2_pins[] = { 2 };
+++static const int gpio3_pins[] = { 3 };
+++static const int gpio4_pins[] = { 4 };
+++static const int gpio5_pins[] = { 5 };
+++static const int gpio6_pins[] = { 6 };
+++static const int gpio7_pins[] = { 7 };
+++static const int gpio8_pins[] = { 8 };
+++static const int gpio9_pins[] = { 9 };
+++static const int gpio10_pins[] = { 10 };
+++static const int gpio11_pins[] = { 11 };
+++static const int gpio12_pins[] = { 12 };
+++static const int gpio13_pins[] = { 13 };
+++static const int gpio14_pins[] = { 14 };
+++static const int gpio15_pins[] = { 15 };
+++static const int gpio16_pins[] = { 16 };
+++static const int gpio17_pins[] = { 17 };
+++static const int gpio18_pins[] = { 18 };
+++static const int gpio19_pins[] = { 19 };
+++static const int gpio20_pins[] = { 20 };
+++static const int gpio21_pins[] = { 21 };
+++static const int gpio22_pins[] = { 22 };
+++static const int gpio23_pins[] = { 23 };
+++static const int gpio24_pins[] = { 24 };
+++static const int gpio25_pins[] = { 25 };
+++static const int gpio26_pins[] = { 26 };
+++static const int gpio27_pins[] = { 27 };
+++static const int gpio28_pins[] = { 28 };
+++static const int gpio29_pins[] = { 29 };
+++static const int gpio30_pins[] = { 30 };
+++static const int gpio31_pins[] = { 31 };
+++static const int gpio32_pins[] = { 32 };
+++static const int gpio33_pins[] = { 33 };
+++static const int gpio34_pins[] = { 34 };
+++static const int gpio35_pins[] = { 35 };
+++static const int gpio36_pins[] = { 36 };
+++static const int gpio37_pins[] = { 37 };
+++static const int pcie_reset0_pins[] = { 28 };
+++static const int pcie_reset1_pins[] = { 29 };
+++
+++static const struct pingroup pinctrl_groups[] = {
+++	PINCTRL_PIN_GROUP("pon", pon),
+++	PINCTRL_PIN_GROUP("sipo", sipo),
+++	PINCTRL_PIN_GROUP("sipo_rclk", sipo_rclk),
+++	PINCTRL_PIN_GROUP("mdio", mdio),
+++	PINCTRL_PIN_GROUP("hsuart", hsuart),
+++	PINCTRL_PIN_GROUP("hsuart_cts_rts", hsuart_cts_rts),
+++	PINCTRL_PIN_GROUP("i2c", i2c),
+++	PINCTRL_PIN_GROUP("jtag_udi", jtag_udi),
+++	PINCTRL_PIN_GROUP("jtag_dfd", jtag_dfd),
+++	PINCTRL_PIN_GROUP("pcm1", pcm1),
+++	PINCTRL_PIN_GROUP("pcm2", pcm2),
+++	PINCTRL_PIN_GROUP("spi", spi),
+++	PINCTRL_PIN_GROUP("spi_quad", spi_quad),
+++	PINCTRL_PIN_GROUP("spi_cs1", spi_cs1),
+++	PINCTRL_PIN_GROUP("pnand", pnand),
+++	PINCTRL_PIN_GROUP("gpio0", gpio0),
+++	PINCTRL_PIN_GROUP("gpio1", gpio1),
+++	PINCTRL_PIN_GROUP("gpio2", gpio2),
+++	PINCTRL_PIN_GROUP("gpio3", gpio3),
+++	PINCTRL_PIN_GROUP("gpio4", gpio4),
+++	PINCTRL_PIN_GROUP("gpio5", gpio5),
+++	PINCTRL_PIN_GROUP("gpio6", gpio6),
+++	PINCTRL_PIN_GROUP("gpio7", gpio7),
+++	PINCTRL_PIN_GROUP("gpio8", gpio8),
+++	PINCTRL_PIN_GROUP("gpio9", gpio9),
+++	PINCTRL_PIN_GROUP("gpio10", gpio10),
+++	PINCTRL_PIN_GROUP("gpio11", gpio11),
+++	PINCTRL_PIN_GROUP("gpio12", gpio12),
+++	PINCTRL_PIN_GROUP("gpio13", gpio13),
+++	PINCTRL_PIN_GROUP("gpio14", gpio14),
+++	PINCTRL_PIN_GROUP("gpio15", gpio15),
+++	PINCTRL_PIN_GROUP("gpio16", gpio16),
+++	PINCTRL_PIN_GROUP("gpio17", gpio17),
+++	PINCTRL_PIN_GROUP("gpio18", gpio18),
+++	PINCTRL_PIN_GROUP("gpio19", gpio19),
+++	PINCTRL_PIN_GROUP("gpio20", gpio20),
+++	PINCTRL_PIN_GROUP("gpio21", gpio21),
+++	PINCTRL_PIN_GROUP("gpio22", gpio22),
+++	PINCTRL_PIN_GROUP("gpio23", gpio23),
+++	PINCTRL_PIN_GROUP("gpio24", gpio24),
+++	PINCTRL_PIN_GROUP("gpio25", gpio25),
+++	PINCTRL_PIN_GROUP("gpio26", gpio26),
+++	PINCTRL_PIN_GROUP("gpio27", gpio27),
+++	PINCTRL_PIN_GROUP("gpio28", gpio28),
+++	PINCTRL_PIN_GROUP("gpio29", gpio29),
+++	PINCTRL_PIN_GROUP("gpio30", gpio30),
+++	PINCTRL_PIN_GROUP("gpio31", gpio31),
+++	PINCTRL_PIN_GROUP("gpio32", gpio32),
+++	PINCTRL_PIN_GROUP("gpio33", gpio33),
+++	PINCTRL_PIN_GROUP("gpio34", gpio34),
+++	PINCTRL_PIN_GROUP("gpio35", gpio35),
+++	PINCTRL_PIN_GROUP("gpio36", gpio36),
+++	PINCTRL_PIN_GROUP("gpio37", gpio37),
+++	PINCTRL_PIN_GROUP("pcie_reset0", pcie_reset0),
+++	PINCTRL_PIN_GROUP("pcie_reset1", pcie_reset1),
++ };
++ 
+++/* shared */
++ static const char *const pon_groups[] = { "pon" };
++-
++ static const char *const sipo_groups[] = { "sipo", "sipo_rclk" };
++-
++ static const char *const mdio_groups[] = { "mdio" };
++-
++-static const char *const an7563_mdio_groups[] = { "mdio" };
++-
++-static const char *const uart_groups[] = { "uart2", "uart2_cts_rts", "hsuart",
++-					   "hsuart_cts_rts", "uart4",
++-					   "uart5" };
++-static const char *const i2c_groups[] = { "i2c1" };
++-static const char *const an7563_i2c_groups[] = { "i2c" };
+++static const char *const uart_groups[] = {
+++	"hsuart", "hsuart_cts_rts"
+++};
++ static const char *const jtag_groups[] = { "jtag_udi", "jtag_dfd" };
++ static const char *const pcm_groups[] = { "pcm1", "pcm2" };
++ static const char *const spi_groups[] = { "spi_quad", "spi_cs1" };
++-static const char *const an7563_spi_groups[] = { "spi", "spi_quad", "spi_cs1" };
++-static const char *const pcm_spi_groups[] = { "pcm_spi", "pcm_spi_int",
++-					      "pcm_spi_rst", "pcm_spi_cs1",
++-					      "pcm_spi_cs2_p156",
++-					      "pcm_spi_cs2_p128",
++-					      "pcm_spi_cs3", "pcm_spi_cs4" };
++-static const char *const an7583_pcm_spi_groups[] = { "pcm_spi", "pcm_spi_int",
++-						     "pcm_spi_rst", "pcm_spi_cs1",
++-						     "pcm_spi_cs2", "pcm_spi_cs3",
++-						     "pcm_spi_cs4" };
++-static const char *const i2s_groups[] = { "i2s" };
++-static const char *const emmc_groups[] = { "emmc" };
++ static const char *const pnand_groups[] = { "pnand" };
++-static const char *const pcie_reset_groups[] = { "pcie_reset0", "pcie_reset1",
++-						 "pcie_reset2" };
++-static const char *const an7583_pcie_reset_groups[] = { "pcie_reset0", "pcie_reset1" };
++-static const char *const an7563_pcie_reset_groups[] = { "pcie_reset0", "pcie_reset1" };
++-static const char *const an7563_uart_groups[] = { "hsuart", "hsuart_cts_rts" };
++-static const char *const an7563_gpio_groups[] = { "gpio28", "gpio29",
++-						  "gpio30", "gpio31",
++-						  "gpio32", "gpio33",
++-						  "gpio34", "gpio35",
++-						  "gpio36", "gpio37" };
++-static const char *const pwm_groups[] = { "gpio0", "gpio1",
++-					  "gpio2", "gpio3",
++-					  "gpio4", "gpio5",
++-					  "gpio6", "gpio7",
++-					  "gpio8", "gpio9",
++-					  "gpio10", "gpio11",
++-					  "gpio12", "gpio13",
++-					  "gpio14", "gpio15",
++-					  "gpio16", "gpio17",
++-					  "gpio18", "gpio19",
++-					  "gpio20", "gpio21",
++-					  "gpio22", "gpio23",
++-					  "gpio24", "gpio25",
++-					  "gpio26", "gpio27",
++-					  "gpio28", "gpio29",
++-					  "gpio30", "gpio31",
++-					  "gpio36", "gpio37",
++-					  "gpio38", "gpio39",
++-					  "gpio40", "gpio41",
++-					  "gpio42", "gpio43",
++-					  "gpio44", "gpio45",
++-					  "gpio46", "gpio47" };
++-static const char *const phy1_led0_groups[] = { "gpio33", "gpio34",
++-						"gpio35", "gpio42",
++-						"gpio43", "gpio44",
++-						"gpio45", "gpio46" };
++-static const char *const phy2_led0_groups[] = { "gpio33", "gpio34",
++-						"gpio35", "gpio42",
++-						"gpio43", "gpio44",
++-						"gpio45", "gpio46" };
++-static const char *const phy3_led0_groups[] = { "gpio33", "gpio34",
++-						"gpio35", "gpio42",
++-						"gpio43", "gpio44",
++-						"gpio45", "gpio46" };
++-static const char *const phy4_led0_groups[] = { "gpio33", "gpio34",
++-						"gpio35", "gpio42",
++-						"gpio43", "gpio44",
++-						"gpio45", "gpio46" };
++-static const char *const phy1_led1_groups[] = { "gpio43", "gpio44",
++-						"gpio45", "gpio46" };
++-static const char *const phy2_led1_groups[] = { "gpio43", "gpio44",
++-						"gpio45", "gpio46" };
++-static const char *const phy3_led1_groups[] = { "gpio43", "gpio44",
++-						"gpio45", "gpio46" };
++-static const char *const phy4_led1_groups[] = { "gpio43", "gpio44",
++-						"gpio45", "gpio46" };
++-static const char *const an7563_pwm_groups[] = { "gpio0", "gpio1",
++-						 "gpio2", "gpio3",
++-						 "gpio4", "gpio5",
++-						 "gpio6", "gpio7",
++-						 "gpio8", "gpio9",
++-						 "gpio10", "gpio11",
++-						 "gpio12", "gpio13",
++-						 "gpio14", "gpio15",
++-						 "gpio16", "gpio17",
++-						 "gpio18", "gpio19",
++-						 "gpio20", "gpio21",
++-						 "gpio22", "gpio23",
++-						 "gpio24", "gpio25",
++-						 "gpio26", "gpio27",
++-						 "gpio28", "gpio29",
++-						 "gpio30", "gpio31",
++-						 "gpio36", "gpio37" };
++-static const char *const an7563_phy1_led0_groups[] = { "gpio8", "gpio9",
++-							"gpio10", "gpio11" };
++-static const char *const an7563_phy2_led0_groups[] = { "gpio8", "gpio9",
++-							"gpio10", "gpio11" };
++-static const char *const an7563_phy3_led0_groups[] = { "gpio8", "gpio9",
++-							"gpio10", "gpio11" };
++-static const char *const an7563_phy4_led0_groups[] = { "gpio8", "gpio9",
++-							"gpio10", "gpio11" };
++-static const char *const an7563_phy1_led1_groups[] = { "gpio4", "gpio5",
++-							"gpio6", "gpio7" };
++-static const char *const an7563_phy2_led1_groups[] = { "gpio4", "gpio5",
++-							"gpio6", "gpio7" };
++-static const char *const an7563_phy3_led1_groups[] = { "gpio4", "gpio5",
++-							"gpio6", "gpio7" };
++-static const char *const an7563_phy4_led1_groups[] = { "gpio4", "gpio5",
++-							"gpio6", "gpio7" };
++-static const char *const an7583_phy1_led0_groups[] = { "gpio1", "gpio2",
++-							"gpio3", "gpio4" };
++-static const char *const an7583_phy2_led0_groups[] = { "gpio1", "gpio2",
++-							"gpio3", "gpio4" };
++-static const char *const an7583_phy3_led0_groups[] = { "gpio1", "gpio2",
++-							"gpio3", "gpio4" };
++-static const char *const an7583_phy4_led0_groups[] = { "gpio1", "gpio2",
++-							"gpio3", "gpio4" };
++-static const char *const an7583_phy1_led1_groups[] = { "gpio8", "gpio9",
++-							"gpio10", "gpio11" };
++-static const char *const an7583_phy2_led1_groups[] = { "gpio8", "gpio9",
++-							"gpio10", "gpio11" };
++-static const char *const an7583_phy3_led1_groups[] = { "gpio8", "gpio9",
++-							"gpio10", "gpio11" };
++-static const char *const an7583_phy4_led1_groups[] = { "gpio8", "gpio9",
++-							"gpio10", "gpio11" };
+++static const char *const gpio_groups[] = {
+++	"gpio28", "gpio29", "gpio30", "gpio31", "gpio32",
+++	"gpio33", "gpio34", "gpio35", "gpio36", "gpio37"
+++};
+++static const char *const pcie_reset_groups[] = {
+++	"pcie_reset0", "pcie_reset1"
+++};
+++static const char *const pwm_groups[] = {
+++	"gpio0",  "gpio1",  "gpio2",  "gpio3",  "gpio4",  "gpio5",
+++	"gpio6",  "gpio7",  "gpio8",  "gpio9",  "gpio10", "gpio11",
+++	"gpio12", "gpio13", "gpio14", "gpio15", "gpio16", "gpio17",
+++	"gpio18", "gpio19", "gpio20", "gpio21", "gpio22", "gpio23",
+++	"gpio24", "gpio25", "gpio26", "gpio27", "gpio28", "gpio29",
+++	"gpio30", "gpio31", "gpio36", "gpio37"
+++};
+++static const char *const phy1_led0_groups[] = {
+++	"gpio8", "gpio9", "gpio10", "gpio11"
+++};
+++static const char *const phy2_led0_groups[] = {
+++	"gpio8", "gpio9", "gpio10", "gpio11"
+++};
+++static const char *const phy3_led0_groups[] = {
+++	"gpio8", "gpio9", "gpio10", "gpio11"
+++};
+++static const char *const phy4_led0_groups[] = {
+++	"gpio8", "gpio9", "gpio10", "gpio11"
+++};
+++static const char *const phy1_led1_groups[] = {
+++	"gpio4", "gpio5", "gpio6", "gpio7"
+++};
+++static const char *const phy2_led1_groups[] = {
+++	"gpio4", "gpio5", "gpio6", "gpio7"
+++};
+++static const char *const phy3_led1_groups[] = {
+++	"gpio4", "gpio5", "gpio6", "gpio7"
+++};
+++static const char *const phy4_led1_groups[] = {
+++	"gpio4", "gpio5", "gpio6", "gpio7"
+++};
++ 
+++/* shared */
++ static const struct airoha_pinctrl_func_group pon_func_group[] = {
++ 	{
++ 		.name = "pon",
++@@ -614,6 +540,7 @@
++ 	},
++ };
++ 
+++/* shared */
++ static const struct airoha_pinctrl_func_group sipo_func_group[] = {
++ 	{
++ 		.name = "sipo",
++@@ -636,30 +563,16 @@
++ 	},
++ };
++ 
+++/*
+++ * On AN7563 the SMI master (MDC/MDIO) is shared with the I2C_SCL/I2C_SDA
+++ * pads and selected via the SGMII MDIO mode bit. I2C is the default pad
+++ * function (no mux bit).
+++ */
++ static const struct airoha_pinctrl_func_group mdio_func_group[] = {
++ 	{
++ 		.name = "mdio",
++ 		.regmap[0] = {
++ 			AIROHA_FUNC_MUX,
++-			REG_GPIO_2ND_I2C_MODE,
++-			GPIO_MDC_IO_MASTER_MODE_MODE,
++-			GPIO_MDC_IO_MASTER_MODE_MODE
++-		},
++-		.regmap[1] = {
++-			AIROHA_FUNC_MUX,
++-			REG_FORCE_GPIO_EN,
++-			FORCE_GPIO_EN(1) | FORCE_GPIO_EN(2),
++-			FORCE_GPIO_EN(1) | FORCE_GPIO_EN(2)
++-		},
++-		.regmap_size = 2,
++-	},
++-};
++-
++-static const struct airoha_pinctrl_func_group an7563_mdio_func_group[] = {
++-	{
++-		.name = "mdio",
++-		.regmap[0] = {
++-			AIROHA_FUNC_MUX,
++ 			REG_GPIO_PON_MODE,
++ 			GPIO_SGMII_MDIO_MODE_MASK,
++ 			GPIO_SGMII_MDIO_MODE_MASK
++@@ -668,75 +581,8 @@
++ 	},
++ };
++ 
++-static const struct airoha_pinctrl_func_group an7563_uart_func_group[] = {
++-	{
++-		.name = "hsuart",
++-		.regmap[0] = {
++-			AIROHA_FUNC_MUX,
++-			REG_GPIO_PON_MODE,
++-			GPIO_HSUART_MODE_MASK | GPIO_HSUART_CTS_RTS_MODE_MASK,
++-			GPIO_HSUART_MODE_MASK
++-		},
++-		.regmap_size = 1,
++-	}, {
++-		.name = "hsuart_cts_rts",
++-		.regmap[0] = {
++-			AIROHA_FUNC_MUX,
++-			REG_GPIO_PON_MODE,
++-			GPIO_HSUART_MODE_MASK | GPIO_HSUART_CTS_RTS_MODE_MASK,
++-			GPIO_HSUART_MODE_MASK | GPIO_HSUART_CTS_RTS_MODE_MASK
++-		},
++-		.regmap_size = 1,
++-	},
++-};
++-
++-static const struct airoha_pinctrl_func_group an7563_i2c_func_group[] = {
++-	{ .name = "i2c" },
++-};
++-
++-static const struct airoha_pinctrl_func_group an7563_spi_func_group[] = {
++-	{ .name = "spi" },
++-	{
++-		.name = "spi_quad",
++-		.regmap[0] = {
++-			AIROHA_FUNC_MUX,
++-			REG_GPIO_SPI_CS1_MODE,
++-			GPIO_SPI_QUAD_MODE_MASK,
++-			GPIO_SPI_QUAD_MODE_MASK
++-		},
++-		.regmap_size = 1,
++-	}, {
++-		.name = "spi_cs1",
++-		.regmap[0] = {
++-			AIROHA_FUNC_MUX,
++-			REG_GPIO_SPI_CS1_MODE,
++-			GPIO_SPI_CS1_MODE_MASK,
++-			GPIO_SPI_CS1_MODE_MASK
++-		},
++-		.regmap_size = 1,
++-	},
++-};
++-
++ static const struct airoha_pinctrl_func_group uart_func_group[] = {
++ 	{
++-		.name = "uart2",
++-		.regmap[0] = {
++-			AIROHA_FUNC_MUX,
++-			REG_GPIO_PON_MODE,
++-			GPIO_UART2_MODE_MASK,
++-			GPIO_UART2_MODE_MASK
++-		},
++-		.regmap_size = 1,
++-	}, {
++-		.name = "uart2_cts_rts",
++-		.regmap[0] = {
++-			AIROHA_FUNC_MUX,
++-			REG_GPIO_PON_MODE,
++-			GPIO_UART2_MODE_MASK | GPIO_UART2_CTS_RTS_MODE_MASK,
++-			GPIO_UART2_MODE_MASK | GPIO_UART2_CTS_RTS_MODE_MASK
++-		},
++-		.regmap_size = 1,
++-	}, {
++ 		.name = "hsuart",
++ 		.regmap[0] = {
++ 			AIROHA_FUNC_MUX,
++@@ -755,40 +601,10 @@
++ 			GPIO_HSUART_MODE_MASK | GPIO_HSUART_CTS_RTS_MODE_MASK
++ 		},
++ 		.regmap_size = 1,
++-	}, {
++-		.name = "uart4",
++-		.regmap[0] = {
++-			AIROHA_FUNC_MUX,
++-			REG_GPIO_PON_MODE,
++-			GPIO_UART4_MODE_MASK,
++-			GPIO_UART4_MODE_MASK
++-		},
++-		.regmap_size = 1,
++-	}, {
++-		.name = "uart5",
++-		.regmap[0] = {
++-			AIROHA_FUNC_MUX,
++-			REG_GPIO_PON_MODE,
++-			GPIO_UART5_MODE_MASK,
++-			GPIO_UART5_MODE_MASK
++-		},
++-		.regmap_size = 1,
++-	},
++-};
++-
++-static const struct airoha_pinctrl_func_group i2c_func_group[] = {
++-	{
++-		.name = "i2c1",
++-		.regmap[0] = {
++-			AIROHA_FUNC_MUX,
++-			REG_GPIO_2ND_I2C_MODE,
++-			GPIO_2ND_I2C_MODE_MASK,
++-			GPIO_2ND_I2C_MODE_MASK
++-		},
++-		.regmap_size = 1,
++ 	},
++ };
++ 
+++/* shared */
++ static const struct airoha_pinctrl_func_group jtag_func_group[] = {
++ 	{
++ 		.name = "jtag_udi",
++@@ -811,6 +627,7 @@
++ 	},
++ };
++ 
+++/* shared */
++ static const struct airoha_pinctrl_func_group pcm_func_group[] = {
++ 	{
++ 		.name = "pcm1",
++@@ -833,6 +650,7 @@
++ 	},
++ };
++ 
+++/* shared */
++ static const struct airoha_pinctrl_func_group spi_func_group[] = {
++ 	{
++ 		.name = "spi_quad",
++@@ -852,138 +670,10 @@
++ 			GPIO_SPI_CS1_MODE_MASK
++ 		},
++ 		.regmap_size = 1,
++-	}, {
++-		.name = "spi_cs2",
++-		.regmap[0] = {
++-			AIROHA_FUNC_MUX,
++-			REG_GPIO_SPI_CS1_MODE,
++-			GPIO_SPI_CS2_MODE_MASK,
++-			GPIO_SPI_CS2_MODE_MASK
++-		},
++-		.regmap_size = 1,
++-	}, {
++-		.name = "spi_cs3",
++-		.regmap[0] = {
++-			AIROHA_FUNC_MUX,
++-			REG_GPIO_SPI_CS1_MODE,
++-			GPIO_SPI_CS3_MODE_MASK,
++-			GPIO_SPI_CS3_MODE_MASK
++-		},
++-		.regmap_size = 1,
++-	}, {
++-		.name = "spi_cs4",
++-		.regmap[0] = {
++-			AIROHA_FUNC_MUX,
++-			REG_GPIO_SPI_CS1_MODE,
++-			GPIO_SPI_CS4_MODE_MASK,
++-			GPIO_SPI_CS4_MODE_MASK
++-		},
++-		.regmap_size = 1,
++-	},
++-};
++-
++-static const struct airoha_pinctrl_func_group pcm_spi_func_group[] = {
++-	{
++-		.name = "pcm_spi",
++-		.regmap[0] = {
++-			AIROHA_FUNC_MUX,
++-			REG_GPIO_SPI_CS1_MODE,
++-			GPIO_PCM_SPI_MODE_MASK,
++-			GPIO_PCM_SPI_MODE_MASK
++-		},
++-		.regmap_size = 1,
++-	}, {
++-		.name = "pcm_spi_int",
++-		.regmap[0] = {
++-			AIROHA_FUNC_MUX,
++-			REG_GPIO_SPI_CS1_MODE,
++-			GPIO_PCM_INT_MODE_MASK,
++-			GPIO_PCM_INT_MODE_MASK
++-		},
++-		.regmap_size = 1,
++-	}, {
++-		.name = "pcm_spi_rst",
++-		.regmap[0] = {
++-			AIROHA_FUNC_MUX,
++-			REG_GPIO_SPI_CS1_MODE,
++-			GPIO_PCM_RESET_MODE_MASK,
++-			GPIO_PCM_RESET_MODE_MASK
++-		},
++-		.regmap_size = 1,
++-	}, {
++-		.name = "pcm_spi_cs1",
++-		.regmap[0] = {
++-			AIROHA_FUNC_MUX,
++-			REG_GPIO_SPI_CS1_MODE,
++-			GPIO_PCM_SPI_CS1_MODE_MASK,
++-			GPIO_PCM_SPI_CS1_MODE_MASK
++-		},
++-		.regmap_size = 1,
++-	}, {
++-		.name = "pcm_spi_cs2_p128",
++-		.regmap[0] = {
++-			AIROHA_FUNC_MUX,
++-			REG_GPIO_SPI_CS1_MODE,
++-			GPIO_PCM_SPI_CS2_MODE_P128_MASK,
++-			GPIO_PCM_SPI_CS2_MODE_P128_MASK
++-		},
++-		.regmap_size = 1,
++-	}, {
++-		.name = "pcm_spi_cs2_p156",
++-		.regmap[0] = {
++-			AIROHA_FUNC_MUX,
++-			REG_GPIO_SPI_CS1_MODE,
++-			GPIO_PCM_SPI_CS2_MODE_P156_MASK,
++-			GPIO_PCM_SPI_CS2_MODE_P156_MASK
++-		},
++-		.regmap_size = 1,
++-	}, {
++-		.name = "pcm_spi_cs3",
++-		.regmap[0] = {
++-			AIROHA_FUNC_MUX,
++-			REG_GPIO_SPI_CS1_MODE,
++-			GPIO_PCM_SPI_CS3_MODE_MASK,
++-			GPIO_PCM_SPI_CS3_MODE_MASK
++-		},
++-		.regmap_size = 1,
++-	}, {
++-		.name = "pcm_spi_cs4",
++-		.regmap[0] = {
++-			AIROHA_FUNC_MUX,
++-			REG_GPIO_SPI_CS1_MODE,
++-			GPIO_PCM_SPI_CS4_MODE_MASK,
++-			GPIO_PCM_SPI_CS4_MODE_MASK
++-		},
++-		.regmap_size = 1,
++-	},
++-};
++-
++-static const struct airoha_pinctrl_func_group i2s_func_group[] = {
++-	{
++-		.name = "i2s",
++-		.regmap[0] = {
++-			AIROHA_FUNC_MUX,
++-			REG_GPIO_2ND_I2C_MODE,
++-			GPIO_I2S_MODE_MASK,
++-			GPIO_I2S_MODE_MASK
++-		},
++-		.regmap_size = 1,
++-	},
++-};
++-
++-static const struct airoha_pinctrl_func_group emmc_func_group[] = {
++-	{
++-		.name = "emmc",
++-		.regmap[0] = {
++-			AIROHA_FUNC_MUX,
++-			REG_GPIO_PON_MODE,
++-			GPIO_EMMC_MODE_MASK,
++-			GPIO_EMMC_MODE_MASK
++-		},
++-		.regmap_size = 1,
++ 	},
++ };
++ 
+++/* shared */
++ static const struct airoha_pinctrl_func_group pnand_func_group[] = {
++ 	{
++ 		.name = "pnand",
++@@ -997,6 +687,29 @@
++ 	},
++ };
++ 
+++static const struct airoha_pinctrl_func_group gpio_func_group[] = {
+++	AIROHA_PINCTRL_GPIO_EXT("gpio28", GPIO28_FLASH_MODE_CFG,
+++				GPIO_PCIE_RESET0_MASK),
+++	AIROHA_PINCTRL_GPIO_EXT("gpio29", GPIO29_FLASH_MODE_CFG,
+++				GPIO_PCIE_RESET1_MASK),
+++	AIROHA_PINCTRL_GPIO_EXT("gpio30", GPIO30_FLASH_MODE_CFG,
+++				I2C_SCL_GPIO_MODE_MASK),
+++	AIROHA_PINCTRL_GPIO_EXT("gpio31", GPIO31_FLASH_MODE_CFG,
+++				I2C_SDA_GPIO_MODE_MASK),
+++	AIROHA_PINCTRL_GPIO("gpio32", SPI_CLK_GPIO_MODE_MASK),
+++	AIROHA_PINCTRL_GPIO("gpio33", SPI_CS_GPIO_MODE_MASK),
+++	AIROHA_PINCTRL_GPIO("gpio34", SPI_MOSI_GPIO_MODE_MASK),
+++	AIROHA_PINCTRL_GPIO("gpio35", SPI_MISO_GPIO_MODE_MASK),
+++	AIROHA_PINCTRL_GPIO_EXT("gpio36", GPIO36_FLASH_MODE_CFG,
+++				UART_TXD_GPIO_MODE_MASK),
+++	AIROHA_PINCTRL_GPIO_EXT("gpio37", GPIO37_FLASH_MODE_CFG,
+++				UART_RXD_GPIO_MODE_MASK),
+++};
+++
+++/*
+++ * On AN7563 a set GPIO_PCIE_RESET{0,1} bit routes the pad to its GPIO
+++ * function, so the PCIe reset function must clear it.
+++ */
++ static const struct airoha_pinctrl_func_group pcie_reset_func_group[] = {
++ 	{
++ 		.name = "pcie_reset0",
++@@ -1004,37 +717,6 @@
++ 			AIROHA_FUNC_MUX,
++ 			REG_GPIO_PON_MODE,
++ 			GPIO_PCIE_RESET0_MASK,
++-			GPIO_PCIE_RESET0_MASK
++-		},
++-		.regmap_size = 1,
++-	}, {
++-		.name = "pcie_reset1",
++-		.regmap[0] = {
++-			AIROHA_FUNC_MUX,
++-			REG_GPIO_PON_MODE,
++-			GPIO_PCIE_RESET1_MASK,
++-			GPIO_PCIE_RESET1_MASK
++-		},
++-		.regmap_size = 1,
++-	}, {
++-		.name = "pcie_reset2",
++-		.regmap[0] = {
++-			AIROHA_FUNC_MUX,
++-			REG_GPIO_PON_MODE,
++-			GPIO_PCIE_RESET2_MASK,
++-			GPIO_PCIE_RESET2_MASK
++-		},
++-		.regmap_size = 1,
++-	},
++-};
++-
++-static const struct airoha_pinctrl_func_group an7563_pcie_reset_func_group[] = {
++-	{
++-		.name = "pcie_reset0",
++-		.regmap[0] = {
++-			AIROHA_FUNC_MUX,
++-			REG_GPIO_PON_MODE,
++-			GPIO_PCIE_RESET0_MASK,
++ 			0
++ 		},
++ 		.regmap_size = 1,
++@@ -1050,62 +732,6 @@
++ 	},
++ };
++ 
++-static const struct airoha_pinctrl_func_group an7563_gpio_func_group[] = {
++-	AIROHA_PINCTRL_AN7563_GPIO("gpio28", GPIO_PCIE_RESET0_MASK),
++-	AIROHA_PINCTRL_AN7563_GPIO("gpio29", GPIO_PCIE_RESET1_MASK),
++-	AIROHA_PINCTRL_AN7563_GPIO("gpio30", AN7563_I2C_SCL_GPIO_MODE_MASK),
++-	AIROHA_PINCTRL_AN7563_GPIO("gpio31", AN7563_I2C_SDA_GPIO_MODE_MASK),
++-	AIROHA_PINCTRL_AN7563_GPIO("gpio32", AN7563_SPI_CLK_GPIO_MODE_MASK),
++-	AIROHA_PINCTRL_AN7563_GPIO("gpio33", AN7563_SPI_CS_GPIO_MODE_MASK),
++-	AIROHA_PINCTRL_AN7563_GPIO("gpio34", AN7563_SPI_MOSI_GPIO_MODE_MASK),
++-	AIROHA_PINCTRL_AN7563_GPIO("gpio35", AN7563_SPI_MISO_GPIO_MODE_MASK),
++-	AIROHA_PINCTRL_AN7563_GPIO("gpio36", AN7563_UART_TXD_GPIO_MODE_MASK),
++-	AIROHA_PINCTRL_AN7563_GPIO("gpio37", AN7563_UART_RXD_GPIO_MODE_MASK),
++-};
++-
++-static const struct airoha_pinctrl_func_group an7563_pwm_func_group[] = {
++-	AIROHA_PINCTRL_PWM("gpio0", GPIO0_FLASH_MODE_CFG),
++-	AIROHA_PINCTRL_PWM("gpio1", GPIO1_FLASH_MODE_CFG),
++-	AIROHA_PINCTRL_PWM("gpio2", GPIO2_FLASH_MODE_CFG),
++-	AIROHA_PINCTRL_PWM("gpio3", GPIO3_FLASH_MODE_CFG),
++-	AIROHA_PINCTRL_PWM("gpio4", GPIO4_FLASH_MODE_CFG),
++-	AIROHA_PINCTRL_PWM("gpio5", GPIO5_FLASH_MODE_CFG),
++-	AIROHA_PINCTRL_PWM("gpio6", GPIO6_FLASH_MODE_CFG),
++-	AIROHA_PINCTRL_PWM("gpio7", GPIO7_FLASH_MODE_CFG),
++-	AIROHA_PINCTRL_PWM("gpio8", GPIO8_FLASH_MODE_CFG),
++-	AIROHA_PINCTRL_PWM("gpio9", GPIO9_FLASH_MODE_CFG),
++-	AIROHA_PINCTRL_PWM("gpio10", GPIO10_FLASH_MODE_CFG),
++-	AIROHA_PINCTRL_PWM("gpio11", GPIO11_FLASH_MODE_CFG),
++-	AIROHA_PINCTRL_PWM("gpio12", GPIO12_FLASH_MODE_CFG),
++-	AIROHA_PINCTRL_PWM("gpio13", GPIO13_FLASH_MODE_CFG),
++-	AIROHA_PINCTRL_PWM("gpio14", GPIO14_FLASH_MODE_CFG),
++-	AIROHA_PINCTRL_PWM("gpio15", GPIO15_FLASH_MODE_CFG),
++-	AIROHA_PINCTRL_PWM_EXT("gpio16", GPIO16_FLASH_MODE_CFG),
++-	AIROHA_PINCTRL_PWM_EXT("gpio17", GPIO17_FLASH_MODE_CFG),
++-	AIROHA_PINCTRL_PWM_EXT("gpio18", GPIO18_FLASH_MODE_CFG),
++-	AIROHA_PINCTRL_PWM_EXT("gpio19", GPIO19_FLASH_MODE_CFG),
++-	AIROHA_PINCTRL_PWM_EXT("gpio20", GPIO20_FLASH_MODE_CFG),
++-	AIROHA_PINCTRL_PWM_EXT("gpio21", GPIO21_FLASH_MODE_CFG),
++-	AIROHA_PINCTRL_PWM_EXT("gpio22", GPIO22_FLASH_MODE_CFG),
++-	AIROHA_PINCTRL_PWM_EXT("gpio23", GPIO23_FLASH_MODE_CFG),
++-	AIROHA_PINCTRL_PWM_EXT("gpio24", GPIO24_FLASH_MODE_CFG),
++-	AIROHA_PINCTRL_PWM_EXT("gpio25", GPIO25_FLASH_MODE_CFG),
++-	AIROHA_PINCTRL_PWM_EXT("gpio26", GPIO26_FLASH_MODE_CFG),
++-	AIROHA_PINCTRL_PWM_EXT("gpio27", GPIO27_FLASH_MODE_CFG),
++-	AIROHA_PINCTRL_PWM_EXT_MUX("gpio28", GPIO28_FLASH_MODE_CFG,
++-					     GPIO_PCIE_RESET0_MASK),
++-	AIROHA_PINCTRL_PWM_EXT_MUX("gpio29", GPIO29_FLASH_MODE_CFG,
++-					     GPIO_PCIE_RESET1_MASK),
++-	AIROHA_PINCTRL_PWM_EXT_MUX("gpio30", GPIO30_FLASH_MODE_CFG,
++-					     AN7563_I2C_SCL_GPIO_MODE_MASK),
++-	AIROHA_PINCTRL_PWM_EXT_MUX("gpio31", GPIO31_FLASH_MODE_CFG,
++-					     AN7563_I2C_SDA_GPIO_MODE_MASK),
++-	AIROHA_PINCTRL_PWM_EXT_MUX("gpio36", GPIO36_FLASH_MODE_CFG,
++-					     AN7563_UART_TXD_GPIO_MODE_MASK),
++-	AIROHA_PINCTRL_PWM_EXT_MUX("gpio37", GPIO37_FLASH_MODE_CFG,
++-					     AN7563_UART_RXD_GPIO_MODE_MASK),
++-};
++-
++ static const struct airoha_pinctrl_func_group pwm_func_group[] = {
++ 	AIROHA_PINCTRL_PWM("gpio0", GPIO0_FLASH_MODE_CFG),
++ 	AIROHA_PINCTRL_PWM("gpio1", GPIO1_FLASH_MODE_CFG),
++@@ -1135,145 +761,26 @@
++ 	AIROHA_PINCTRL_PWM_EXT("gpio25", GPIO25_FLASH_MODE_CFG),
++ 	AIROHA_PINCTRL_PWM_EXT("gpio26", GPIO26_FLASH_MODE_CFG),
++ 	AIROHA_PINCTRL_PWM_EXT("gpio27", GPIO27_FLASH_MODE_CFG),
++-	AIROHA_PINCTRL_PWM_EXT("gpio28", GPIO28_FLASH_MODE_CFG),
++-	AIROHA_PINCTRL_PWM_EXT("gpio29", GPIO29_FLASH_MODE_CFG),
++-	AIROHA_PINCTRL_PWM_EXT("gpio30", GPIO30_FLASH_MODE_CFG),
++-	AIROHA_PINCTRL_PWM_EXT("gpio31", GPIO31_FLASH_MODE_CFG),
++-	AIROHA_PINCTRL_PWM_EXT("gpio36", GPIO36_FLASH_MODE_CFG),
++-	AIROHA_PINCTRL_PWM_EXT("gpio37", GPIO37_FLASH_MODE_CFG),
++-	AIROHA_PINCTRL_PWM_EXT("gpio38", GPIO38_FLASH_MODE_CFG),
++-	AIROHA_PINCTRL_PWM_EXT("gpio39", GPIO39_FLASH_MODE_CFG),
++-	AIROHA_PINCTRL_PWM_EXT("gpio40", GPIO40_FLASH_MODE_CFG),
++-	AIROHA_PINCTRL_PWM_EXT("gpio41", GPIO41_FLASH_MODE_CFG),
++-	AIROHA_PINCTRL_PWM_EXT("gpio42", GPIO42_FLASH_MODE_CFG),
++-	AIROHA_PINCTRL_PWM_EXT("gpio43", GPIO43_FLASH_MODE_CFG),
++-	AIROHA_PINCTRL_PWM_EXT("gpio44", GPIO44_FLASH_MODE_CFG),
++-	AIROHA_PINCTRL_PWM_EXT("gpio45", GPIO45_FLASH_MODE_CFG),
++-	AIROHA_PINCTRL_PWM_EXT("gpio46", GPIO46_FLASH_MODE_CFG),
++-	AIROHA_PINCTRL_PWM_EXT("gpio47", GPIO47_FLASH_MODE_CFG),
++-};
++-
+++	AIROHA_PINCTRL_PWM_EXT_SEC("gpio28", GPIO28_FLASH_MODE_CFG,
+++				   GPIO_PCIE_RESET0_MASK),
+++	AIROHA_PINCTRL_PWM_EXT_SEC("gpio29", GPIO29_FLASH_MODE_CFG,
+++				   GPIO_PCIE_RESET1_MASK),
+++	AIROHA_PINCTRL_PWM_EXT_SEC("gpio30", GPIO30_FLASH_MODE_CFG,
+++				   I2C_SCL_GPIO_MODE_MASK),
+++	AIROHA_PINCTRL_PWM_EXT_SEC("gpio31", GPIO31_FLASH_MODE_CFG,
+++				   I2C_SDA_GPIO_MODE_MASK),
+++	AIROHA_PINCTRL_PWM_EXT_SEC("gpio36", GPIO36_FLASH_MODE_CFG,
+++				   UART_TXD_GPIO_MODE_MASK),
+++	AIROHA_PINCTRL_PWM_EXT_SEC("gpio37", GPIO37_FLASH_MODE_CFG,
+++				   UART_RXD_GPIO_MODE_MASK),
+++};
+++
+++/*
+++ * LED pad mapping (datasheet table 4-9):
+++ * GPIO8: LAN0_LED0, GPIO9: LAN1_LED0, GPIO10: LAN2_LED0, GPIO11: LAN3_LED0
+++ * GPIO7: LAN0_LED1, GPIO6: LAN1_LED1, GPIO5: LAN2_LED1, GPIO4: LAN3_LED1
+++ */
++ static const struct airoha_pinctrl_func_group phy1_led0_func_group[] = {
++-	AIROHA_PINCTRL_PHY_LED0("gpio33", GPIO_LAN0_LED0_MODE_MASK,
++-				LAN0_LED_MAPPING_MASK, LAN0_PHY_LED_MAP(0)),
++-	AIROHA_PINCTRL_PHY_LED0("gpio34", GPIO_LAN1_LED0_MODE_MASK,
++-				LAN1_LED_MAPPING_MASK, LAN1_PHY_LED_MAP(0)),
++-	AIROHA_PINCTRL_PHY_LED0("gpio35", GPIO_LAN2_LED0_MODE_MASK,
++-				LAN2_LED_MAPPING_MASK, LAN2_PHY_LED_MAP(0)),
++-	AIROHA_PINCTRL_PHY_LED0("gpio42", GPIO_LAN3_LED0_MODE_MASK,
++-				LAN3_LED_MAPPING_MASK, LAN3_PHY_LED_MAP(0)),
++-	AIROHA_PINCTRL_PHY_LED0("gpio43", GPIO_LAN0_LED0_MODE_MASK,
++-				LAN0_LED_MAPPING_MASK, LAN0_PHY_LED_MAP(0)),
++-	AIROHA_PINCTRL_PHY_LED0("gpio44", GPIO_LAN1_LED0_MODE_MASK,
++-				LAN1_LED_MAPPING_MASK, LAN1_PHY_LED_MAP(0)),
++-	AIROHA_PINCTRL_PHY_LED0("gpio45", GPIO_LAN2_LED0_MODE_MASK,
++-				LAN2_LED_MAPPING_MASK, LAN2_PHY_LED_MAP(0)),
++-	AIROHA_PINCTRL_PHY_LED0("gpio46", GPIO_LAN3_LED0_MODE_MASK,
++-				LAN3_LED_MAPPING_MASK, LAN3_PHY_LED_MAP(0)),
++-};
++-
++-static const struct airoha_pinctrl_func_group phy2_led0_func_group[] = {
++-	AIROHA_PINCTRL_PHY_LED0("gpio33", GPIO_LAN0_LED0_MODE_MASK,
++-				LAN0_LED_MAPPING_MASK, LAN0_PHY_LED_MAP(1)),
++-	AIROHA_PINCTRL_PHY_LED0("gpio34", GPIO_LAN1_LED0_MODE_MASK,
++-				LAN1_LED_MAPPING_MASK, LAN1_PHY_LED_MAP(1)),
++-	AIROHA_PINCTRL_PHY_LED0("gpio35", GPIO_LAN2_LED0_MODE_MASK,
++-				LAN2_LED_MAPPING_MASK, LAN2_PHY_LED_MAP(1)),
++-	AIROHA_PINCTRL_PHY_LED0("gpio42", GPIO_LAN3_LED0_MODE_MASK,
++-				LAN3_LED_MAPPING_MASK, LAN3_PHY_LED_MAP(1)),
++-	AIROHA_PINCTRL_PHY_LED0("gpio43", GPIO_LAN0_LED0_MODE_MASK,
++-				LAN0_LED_MAPPING_MASK, LAN0_PHY_LED_MAP(1)),
++-	AIROHA_PINCTRL_PHY_LED0("gpio44", GPIO_LAN1_LED0_MODE_MASK,
++-				LAN1_LED_MAPPING_MASK, LAN1_PHY_LED_MAP(1)),
++-	AIROHA_PINCTRL_PHY_LED0("gpio45", GPIO_LAN2_LED0_MODE_MASK,
++-				LAN2_LED_MAPPING_MASK, LAN2_PHY_LED_MAP(1)),
++-	AIROHA_PINCTRL_PHY_LED0("gpio46", GPIO_LAN3_LED0_MODE_MASK,
++-				LAN3_LED_MAPPING_MASK, LAN3_PHY_LED_MAP(1)),
++-};
++-
++-static const struct airoha_pinctrl_func_group phy3_led0_func_group[] = {
++-	AIROHA_PINCTRL_PHY_LED0("gpio33", GPIO_LAN0_LED0_MODE_MASK,
++-				LAN0_LED_MAPPING_MASK, LAN0_PHY_LED_MAP(2)),
++-	AIROHA_PINCTRL_PHY_LED0("gpio34", GPIO_LAN1_LED0_MODE_MASK,
++-				LAN1_LED_MAPPING_MASK, LAN1_PHY_LED_MAP(2)),
++-	AIROHA_PINCTRL_PHY_LED0("gpio35", GPIO_LAN2_LED0_MODE_MASK,
++-				LAN2_LED_MAPPING_MASK, LAN2_PHY_LED_MAP(2)),
++-	AIROHA_PINCTRL_PHY_LED0("gpio42", GPIO_LAN3_LED0_MODE_MASK,
++-				LAN3_LED_MAPPING_MASK, LAN3_PHY_LED_MAP(2)),
++-	AIROHA_PINCTRL_PHY_LED0("gpio43", GPIO_LAN0_LED0_MODE_MASK,
++-				LAN0_LED_MAPPING_MASK, LAN0_PHY_LED_MAP(2)),
++-	AIROHA_PINCTRL_PHY_LED0("gpio44", GPIO_LAN1_LED0_MODE_MASK,
++-				LAN1_LED_MAPPING_MASK, LAN1_PHY_LED_MAP(2)),
++-	AIROHA_PINCTRL_PHY_LED0("gpio45", GPIO_LAN2_LED0_MODE_MASK,
++-				LAN2_LED_MAPPING_MASK, LAN2_PHY_LED_MAP(2)),
++-	AIROHA_PINCTRL_PHY_LED0("gpio46", GPIO_LAN3_LED0_MODE_MASK,
++-				LAN3_LED_MAPPING_MASK, LAN3_PHY_LED_MAP(2)),
++-};
++-
++-static const struct airoha_pinctrl_func_group phy4_led0_func_group[] = {
++-	AIROHA_PINCTRL_PHY_LED0("gpio33", GPIO_LAN0_LED0_MODE_MASK,
++-				LAN0_LED_MAPPING_MASK, LAN0_PHY_LED_MAP(3)),
++-	AIROHA_PINCTRL_PHY_LED0("gpio34", GPIO_LAN1_LED0_MODE_MASK,
++-				LAN1_LED_MAPPING_MASK, LAN1_PHY_LED_MAP(3)),
++-	AIROHA_PINCTRL_PHY_LED0("gpio35", GPIO_LAN2_LED0_MODE_MASK,
++-				LAN2_LED_MAPPING_MASK, LAN2_PHY_LED_MAP(3)),
++-	AIROHA_PINCTRL_PHY_LED0("gpio42", GPIO_LAN3_LED0_MODE_MASK,
++-				LAN3_LED_MAPPING_MASK, LAN3_PHY_LED_MAP(3)),
++-	AIROHA_PINCTRL_PHY_LED0("gpio43", GPIO_LAN0_LED0_MODE_MASK,
++-				LAN0_LED_MAPPING_MASK, LAN0_PHY_LED_MAP(3)),
++-	AIROHA_PINCTRL_PHY_LED0("gpio44", GPIO_LAN1_LED0_MODE_MASK,
++-				LAN1_LED_MAPPING_MASK, LAN1_PHY_LED_MAP(3)),
++-	AIROHA_PINCTRL_PHY_LED0("gpio45", GPIO_LAN2_LED0_MODE_MASK,
++-				LAN2_LED_MAPPING_MASK, LAN2_PHY_LED_MAP(3)),
++-	AIROHA_PINCTRL_PHY_LED0("gpio46", GPIO_LAN3_LED0_MODE_MASK,
++-				LAN3_LED_MAPPING_MASK, LAN3_PHY_LED_MAP(3)),
++-};
++-
++-static const struct airoha_pinctrl_func_group phy1_led1_func_group[] = {
++-	AIROHA_PINCTRL_PHY_LED1("gpio43", GPIO_LAN0_LED1_MODE_MASK,
++-				LAN0_LED_MAPPING_MASK, LAN0_PHY_LED_MAP(0)),
++-	AIROHA_PINCTRL_PHY_LED1("gpio44", GPIO_LAN1_LED1_MODE_MASK,
++-				LAN1_LED_MAPPING_MASK, LAN1_PHY_LED_MAP(0)),
++-	AIROHA_PINCTRL_PHY_LED1("gpio45", GPIO_LAN2_LED1_MODE_MASK,
++-				LAN2_LED_MAPPING_MASK, LAN2_PHY_LED_MAP(0)),
++-	AIROHA_PINCTRL_PHY_LED1("gpio46", GPIO_LAN3_LED1_MODE_MASK,
++-				LAN3_LED_MAPPING_MASK, LAN3_PHY_LED_MAP(0)),
++-};
++-
++-static const struct airoha_pinctrl_func_group phy2_led1_func_group[] = {
++-	AIROHA_PINCTRL_PHY_LED1("gpio43", GPIO_LAN0_LED1_MODE_MASK,
++-				LAN0_LED_MAPPING_MASK, LAN0_PHY_LED_MAP(1)),
++-	AIROHA_PINCTRL_PHY_LED1("gpio44", GPIO_LAN1_LED1_MODE_MASK,
++-				LAN1_LED_MAPPING_MASK, LAN1_PHY_LED_MAP(1)),
++-	AIROHA_PINCTRL_PHY_LED1("gpio45", GPIO_LAN2_LED1_MODE_MASK,
++-				LAN2_LED_MAPPING_MASK, LAN2_PHY_LED_MAP(1)),
++-	AIROHA_PINCTRL_PHY_LED1("gpio46", GPIO_LAN3_LED1_MODE_MASK,
++-				LAN3_LED_MAPPING_MASK, LAN3_PHY_LED_MAP(1)),
++-};
++-
++-static const struct airoha_pinctrl_func_group phy3_led1_func_group[] = {
++-	AIROHA_PINCTRL_PHY_LED1("gpio43", GPIO_LAN0_LED1_MODE_MASK,
++-				LAN0_LED_MAPPING_MASK, LAN0_PHY_LED_MAP(2)),
++-	AIROHA_PINCTRL_PHY_LED1("gpio44", GPIO_LAN1_LED1_MODE_MASK,
++-				LAN1_LED_MAPPING_MASK, LAN1_PHY_LED_MAP(2)),
++-	AIROHA_PINCTRL_PHY_LED1("gpio45", GPIO_LAN2_LED1_MODE_MASK,
++-				LAN2_LED_MAPPING_MASK, LAN2_PHY_LED_MAP(2)),
++-	AIROHA_PINCTRL_PHY_LED1("gpio46", GPIO_LAN3_LED1_MODE_MASK,
++-				LAN3_LED_MAPPING_MASK, LAN3_PHY_LED_MAP(2)),
++-};
++-
++-static const struct airoha_pinctrl_func_group phy4_led1_func_group[] = {
++-	AIROHA_PINCTRL_PHY_LED1("gpio43", GPIO_LAN0_LED1_MODE_MASK,
++-				LAN0_LED_MAPPING_MASK, LAN0_PHY_LED_MAP(2)),
++-	AIROHA_PINCTRL_PHY_LED1("gpio44", GPIO_LAN1_LED1_MODE_MASK,
++-				LAN1_LED_MAPPING_MASK, LAN1_PHY_LED_MAP(2)),
++-	AIROHA_PINCTRL_PHY_LED1("gpio45", GPIO_LAN2_LED1_MODE_MASK,
++-				LAN2_LED_MAPPING_MASK, LAN2_PHY_LED_MAP(2)),
++-	AIROHA_PINCTRL_PHY_LED1("gpio46", GPIO_LAN3_LED1_MODE_MASK,
++-				LAN3_LED_MAPPING_MASK, LAN3_PHY_LED_MAP(2)),
++-};
++-
++-static const struct airoha_pinctrl_func_group an7563_phy1_led0_func_group[] = {
++ 	AIROHA_PINCTRL_PHY_LED0("gpio8", GPIO_LAN0_LED0_MODE_MASK,
++ 				LAN0_LED_MAPPING_MASK, LAN0_PHY_LED_MAP(0)),
++ 	AIROHA_PINCTRL_PHY_LED0("gpio9", GPIO_LAN1_LED0_MODE_MASK,
++@@ -1284,7 +791,7 @@
++ 				LAN3_LED_MAPPING_MASK, LAN3_PHY_LED_MAP(0)),
++ };
++ 
++-static const struct airoha_pinctrl_func_group an7563_phy2_led0_func_group[] = {
+++static const struct airoha_pinctrl_func_group phy2_led0_func_group[] = {
++ 	AIROHA_PINCTRL_PHY_LED0("gpio8", GPIO_LAN0_LED0_MODE_MASK,
++ 				LAN0_LED_MAPPING_MASK, LAN0_PHY_LED_MAP(1)),
++ 	AIROHA_PINCTRL_PHY_LED0("gpio9", GPIO_LAN1_LED0_MODE_MASK,
++@@ -1295,7 +802,7 @@
++ 				LAN3_LED_MAPPING_MASK, LAN3_PHY_LED_MAP(1)),
++ };
++ 
++-static const struct airoha_pinctrl_func_group an7563_phy3_led0_func_group[] = {
+++static const struct airoha_pinctrl_func_group phy3_led0_func_group[] = {
++ 	AIROHA_PINCTRL_PHY_LED0("gpio8", GPIO_LAN0_LED0_MODE_MASK,
++ 				LAN0_LED_MAPPING_MASK, LAN0_PHY_LED_MAP(2)),
++ 	AIROHA_PINCTRL_PHY_LED0("gpio9", GPIO_LAN1_LED0_MODE_MASK,
++@@ -1306,7 +813,7 @@
++ 				LAN3_LED_MAPPING_MASK, LAN3_PHY_LED_MAP(2)),
++ };
++ 
++-static const struct airoha_pinctrl_func_group an7563_phy4_led0_func_group[] = {
+++static const struct airoha_pinctrl_func_group phy4_led0_func_group[] = {
++ 	AIROHA_PINCTRL_PHY_LED0("gpio8", GPIO_LAN0_LED0_MODE_MASK,
++ 				LAN0_LED_MAPPING_MASK, LAN0_PHY_LED_MAP(3)),
++ 	AIROHA_PINCTRL_PHY_LED0("gpio9", GPIO_LAN1_LED0_MODE_MASK,
++@@ -1317,7 +824,7 @@
++ 				LAN3_LED_MAPPING_MASK, LAN3_PHY_LED_MAP(3)),
++ };
++ 
++-static const struct airoha_pinctrl_func_group an7563_phy1_led1_func_group[] = {
+++static const struct airoha_pinctrl_func_group phy1_led1_func_group[] = {
++ 	AIROHA_PINCTRL_PHY_LED1("gpio4", GPIO_LAN3_LED1_MODE_MASK,
++ 				LAN3_LED_MAPPING_MASK, LAN3_PHY_LED_MAP(0)),
++ 	AIROHA_PINCTRL_PHY_LED1("gpio5", GPIO_LAN2_LED1_MODE_MASK,
++@@ -1328,7 +835,7 @@
++ 				LAN0_LED_MAPPING_MASK, LAN0_PHY_LED_MAP(0)),
++ };
++ 
++-static const struct airoha_pinctrl_func_group an7563_phy2_led1_func_group[] = {
+++static const struct airoha_pinctrl_func_group phy2_led1_func_group[] = {
++ 	AIROHA_PINCTRL_PHY_LED1("gpio4", GPIO_LAN3_LED1_MODE_MASK,
++ 				LAN3_LED_MAPPING_MASK, LAN3_PHY_LED_MAP(1)),
++ 	AIROHA_PINCTRL_PHY_LED1("gpio5", GPIO_LAN2_LED1_MODE_MASK,
++@@ -1339,7 +846,7 @@
++ 				LAN0_LED_MAPPING_MASK, LAN0_PHY_LED_MAP(1)),
++ };
++ 
++-static const struct airoha_pinctrl_func_group an7563_phy3_led1_func_group[] = {
+++static const struct airoha_pinctrl_func_group phy3_led1_func_group[] = {
++ 	AIROHA_PINCTRL_PHY_LED1("gpio4", GPIO_LAN3_LED1_MODE_MASK,
++ 				LAN3_LED_MAPPING_MASK, LAN3_PHY_LED_MAP(2)),
++ 	AIROHA_PINCTRL_PHY_LED1("gpio5", GPIO_LAN2_LED1_MODE_MASK,
++@@ -1350,7 +857,7 @@
++ 				LAN0_LED_MAPPING_MASK, LAN0_PHY_LED_MAP(2)),
++ };
++ 
++-static const struct airoha_pinctrl_func_group an7563_phy4_led1_func_group[] = {
+++static const struct airoha_pinctrl_func_group phy4_led1_func_group[] = {
++ 	AIROHA_PINCTRL_PHY_LED1("gpio4", GPIO_LAN3_LED1_MODE_MASK,
++ 				LAN3_LED_MAPPING_MASK, LAN3_PHY_LED_MAP(3)),
++ 	AIROHA_PINCTRL_PHY_LED1("gpio5", GPIO_LAN2_LED1_MODE_MASK,
++@@ -1361,30 +868,34 @@
++ 				LAN0_LED_MAPPING_MASK, LAN0_PHY_LED_MAP(3)),
++ };
++ 
++-static const struct airoha_pinctrl_func an7563_pinctrl_funcs[] = {
+++static const char *const i2c_groups[] = { "i2c" };
+++static const struct airoha_pinctrl_func_group i2c_func_group[] = {
+++	{ .name = "i2c" },
+++};
+++static const struct airoha_pinctrl_func pinctrl_funcs[] = {
++ 	PINCTRL_FUNC_DESC("pon", pon),
++ 	PINCTRL_FUNC_DESC("sipo", sipo),
++-	PINCTRL_FUNC_DESC("mdio", an7563_mdio),
++-	PINCTRL_FUNC_DESC("uart", an7563_uart),
++-	PINCTRL_FUNC_DESC("i2c", an7563_i2c),
+++	PINCTRL_FUNC_DESC("mdio", mdio),
+++	PINCTRL_FUNC_DESC("uart", uart),
+++	PINCTRL_FUNC_DESC("i2c", i2c),
++ 	PINCTRL_FUNC_DESC("jtag", jtag),
++ 	PINCTRL_FUNC_DESC("pcm", pcm),
++-	PINCTRL_FUNC_DESC("spi", an7563_spi),
+++	PINCTRL_FUNC_DESC("spi", spi),
++ 	PINCTRL_FUNC_DESC("pnand", pnand),
++-	PINCTRL_FUNC_DESC("pcie_reset", an7563_pcie_reset),
++-	PINCTRL_FUNC_DESC("pwm", an7563_pwm),
++-	PINCTRL_FUNC_DESC("gpio", an7563_gpio),
++-	PINCTRL_FUNC_DESC("phy1_led0", an7563_phy1_led0),
++-	PINCTRL_FUNC_DESC("phy2_led0", an7563_phy2_led0),
++-	PINCTRL_FUNC_DESC("phy3_led0", an7563_phy3_led0),
++-	PINCTRL_FUNC_DESC("phy4_led0", an7563_phy4_led0),
++-	PINCTRL_FUNC_DESC("phy1_led1", an7563_phy1_led1),
++-	PINCTRL_FUNC_DESC("phy2_led1", an7563_phy2_led1),
++-	PINCTRL_FUNC_DESC("phy3_led1", an7563_phy3_led1),
++-	PINCTRL_FUNC_DESC("phy4_led1", an7563_phy4_led1),
+++	PINCTRL_FUNC_DESC("gpio", gpio),
+++	PINCTRL_FUNC_DESC("pcie_reset", pcie_reset),
+++	PINCTRL_FUNC_DESC("pwm", pwm),
+++	PINCTRL_FUNC_DESC("phy1_led0", phy1_led0),
+++	PINCTRL_FUNC_DESC("phy2_led0", phy2_led0),
+++	PINCTRL_FUNC_DESC("phy3_led0", phy3_led0),
+++	PINCTRL_FUNC_DESC("phy4_led0", phy4_led0),
+++	PINCTRL_FUNC_DESC("phy1_led1", phy1_led1),
+++	PINCTRL_FUNC_DESC("phy2_led1", phy2_led1),
+++	PINCTRL_FUNC_DESC("phy3_led1", phy3_led1),
+++	PINCTRL_FUNC_DESC("phy4_led1", phy4_led1),
++ };
++ 
++-static const struct airoha_pinctrl_conf an7563_pinctrl_pullup_conf[] = {
+++static const struct airoha_pinctrl_conf pinctrl_pullup_conf[] = {
++ 	PINCTRL_CONF_DESC(0, REG_GPIO_L_PU, BIT(0)),
++ 	PINCTRL_CONF_DESC(1, REG_GPIO_L_PU, BIT(1)),
++ 	PINCTRL_CONF_DESC(2, REG_GPIO_L_PU, BIT(2)),
++@@ -1425,7 +936,7 @@
++ 	PINCTRL_CONF_DESC(37, REG_I2C_SDA_PU, UART1_RXD_PU_MASK),
++ };
++ 
++-static const struct airoha_pinctrl_conf an7563_pinctrl_pulldown_conf[] = {
+++static const struct airoha_pinctrl_conf pinctrl_pulldown_conf[] = {
++ 	PINCTRL_CONF_DESC(0, REG_GPIO_L_PD, BIT(0)),
++ 	PINCTRL_CONF_DESC(1, REG_GPIO_L_PD, BIT(1)),
++ 	PINCTRL_CONF_DESC(2, REG_GPIO_L_PD, BIT(2)),
++@@ -1466,7 +977,7 @@
++ 	PINCTRL_CONF_DESC(37, REG_I2C_SDA_PD, UART1_RXD_PD_MASK),
++ };
++ 
++-static const struct airoha_pinctrl_conf an7563_pinctrl_drive_e2_conf[] = {
+++static const struct airoha_pinctrl_conf pinctrl_drive_e2_conf[] = {
++ 	PINCTRL_CONF_DESC(0, REG_GPIO_L_E2, BIT(0)),
++ 	PINCTRL_CONF_DESC(1, REG_GPIO_L_E2, BIT(1)),
++ 	PINCTRL_CONF_DESC(2, REG_GPIO_L_E2, BIT(2)),
++@@ -1507,7 +1018,7 @@
++ 	PINCTRL_CONF_DESC(37, REG_I2C_SDA_E2, UART1_RXD_E2_MASK),
++ };
++ 
++-static const struct airoha_pinctrl_conf an7563_pinctrl_drive_e4_conf[] = {
+++static const struct airoha_pinctrl_conf pinctrl_drive_e4_conf[] = {
++ 	PINCTRL_CONF_DESC(0, REG_GPIO_L_E4, BIT(0)),
++ 	PINCTRL_CONF_DESC(1, REG_GPIO_L_E4, BIT(1)),
++ 	PINCTRL_CONF_DESC(2, REG_GPIO_L_E4, BIT(2)),
++@@ -1548,61 +1059,63 @@
++ 	PINCTRL_CONF_DESC(37, REG_I2C_SDA_E4, UART1_RXD_E4_MASK),
++ };
++ 
++-static const struct airoha_pinctrl_conf an7563_pinctrl_pcie_rst_od_conf[] = {
+++static const struct airoha_pinctrl_conf pinctrl_pcie_rst_od_conf[] = {
++ 	PINCTRL_CONF_DESC(28, REG_PCIE_RESET_OD, PCIE0_RESET_OD_MASK),
++ 	PINCTRL_CONF_DESC(29, REG_PCIE_RESET_OD, PCIE1_RESET_OD_MASK),
++ };
++ 
++-static const struct airoha_pinctrl_match_data an7563_pinctrl_match_data = {
+++static const struct airoha_pinctrl_match_data pinctrl_match_data = {
++ 	.chip_scu_compatible = "airoha,en7581-chip-scu",
++ 	.pinctrl_name = KBUILD_MODNAME,
++ 	.pinctrl_owner = THIS_MODULE,
++-	.pins = an7563_pinctrl_pins,
++-	.num_pins = ARRAY_SIZE(an7563_pinctrl_pins),
++-	.grps = an7563_pinctrl_groups,
++-	.num_grps = ARRAY_SIZE(an7563_pinctrl_groups),
++-	.funcs = an7563_pinctrl_funcs,
++-	.num_funcs = ARRAY_SIZE(an7563_pinctrl_funcs),
+++	.pins = pinctrl_pins,
+++	.num_pins = ARRAY_SIZE(pinctrl_pins),
+++	.grps = pinctrl_groups,
+++	.num_grps = ARRAY_SIZE(pinctrl_groups),
+++	.funcs = pinctrl_funcs,
+++	.num_funcs = ARRAY_SIZE(pinctrl_funcs),
++ 	.num_irq_pins = AIROHA_NUM_PINS,
++ 	.confs_info = {
++ 		[AIROHA_PINCTRL_CONFS_PULLUP] = {
++-			.confs = an7563_pinctrl_pullup_conf,
++-			.num_confs = ARRAY_SIZE(an7563_pinctrl_pullup_conf),
+++			.confs = pinctrl_pullup_conf,
+++			.num_confs = ARRAY_SIZE(pinctrl_pullup_conf),
++ 		},
++ 		[AIROHA_PINCTRL_CONFS_PULLDOWN] = {
++-			.confs = an7563_pinctrl_pulldown_conf,
++-			.num_confs = ARRAY_SIZE(an7563_pinctrl_pulldown_conf),
+++			.confs = pinctrl_pulldown_conf,
+++			.num_confs = ARRAY_SIZE(pinctrl_pulldown_conf),
++ 		},
++ 		[AIROHA_PINCTRL_CONFS_DRIVE_E2] = {
++-			.confs = an7563_pinctrl_drive_e2_conf,
++-			.num_confs = ARRAY_SIZE(an7563_pinctrl_drive_e2_conf),
+++			.confs = pinctrl_drive_e2_conf,
+++			.num_confs = ARRAY_SIZE(pinctrl_drive_e2_conf),
++ 		},
++ 		[AIROHA_PINCTRL_CONFS_DRIVE_E4] = {
++-			.confs = an7563_pinctrl_drive_e4_conf,
++-			.num_confs = ARRAY_SIZE(an7563_pinctrl_drive_e4_conf),
+++			.confs = pinctrl_drive_e4_conf,
+++			.num_confs = ARRAY_SIZE(pinctrl_drive_e4_conf),
++ 		},
++ 		[AIROHA_PINCTRL_CONFS_PCIE_RST_OD] = {
++-			.confs = an7563_pinctrl_pcie_rst_od_conf,
++-			.num_confs = ARRAY_SIZE(an7563_pinctrl_pcie_rst_od_conf),
+++			.confs = pinctrl_pcie_rst_od_conf,
+++			.num_confs = ARRAY_SIZE(pinctrl_pcie_rst_od_conf),
++ 		},
++ 	},
++ };
++ 
++-static const struct of_device_id an7563_pinctrl_of_match[] = {
++-	{ .compatible = "airoha,an7563-pinctrl", .data = &an7563_pinctrl_match_data },
++-	{ }
+++static const struct of_device_id airoha_pinctrl_of_match[] = {
+++	{ .compatible = "airoha,an7563-pinctrl", .data = &pinctrl_match_data },
+++	{ /* sentinel */ }
++ };
++-MODULE_DEVICE_TABLE(of, an7563_pinctrl_of_match);
+++MODULE_DEVICE_TABLE(of, airoha_pinctrl_of_match);
++ 
++-static struct platform_driver an7563_pinctrl_driver = {
+++static struct platform_driver airoha_pinctrl_driver = {
++ 	.probe = airoha_pinctrl_probe,
++ 	.driver = {
++ 		.name = "pinctrl-airoha-an7563",
++-		.of_match_table = an7563_pinctrl_of_match,
+++		.of_match_table = airoha_pinctrl_of_match,
++ 	},
++ };
++-module_platform_driver(an7563_pinctrl_driver);
+++module_platform_driver(airoha_pinctrl_driver);
++ 
++ MODULE_LICENSE("GPL");
++-MODULE_AUTHOR("Ray Liu <ray.xy.liu@gmail.com>");
+++MODULE_AUTHOR("Lorenzo Bianconi <lorenzo@kernel.org>");
+++MODULE_AUTHOR("Benjamin Larsson <benjamin.larsson@genexis.eu>");
+++MODULE_AUTHOR("Markus Gothe <markus.gothe@genexis.eu>");
++ MODULE_DESCRIPTION("Pinctrl driver for Airoha AN7563 SoC");
+diff --git a/target/linux/airoha/patches-6.18/998-dt-bindings-airoha-describe-hardware.patch b/target/linux/airoha/patches-6.18/998-dt-bindings-airoha-describe-hardware.patch
+new file mode 100644
+index 0000000000000000000000000000000000000000..e5e2451c245ead1bcf34fef4e0048b826bba4ccc
+--- /dev/null
++++ b/target/linux/airoha/patches-6.18/998-dt-bindings-airoha-describe-hardware.patch
+@@ -0,0 +1,145 @@
++--- a/Documentation/devicetree/bindings/clock/airoha,en7523-scu.yaml
+++++ b/Documentation/devicetree/bindings/clock/airoha,en7523-scu.yaml
++@@ -44,6 +44,10 @@
++       - description: misc scu base address
++     minItems: 1
++ 
+++  interrupts:
+++    maxItems: 1
+++    description: PBUS access timeout interrupt (AN7563 only).
+++
++   "#clock-cells":
++     description:
++       The first cell indicates the clock number, see [1] for available
++@@ -69,6 +73,19 @@
++   - if:
++       properties:
++         compatible:
+++          contains:
+++            const: airoha,an7563-scu
+++    then:
+++      properties:
+++        reg:
+++          maxItems: 1
+++    else:
+++      properties:
+++        interrupts: false
+++
+++  - if:
+++      properties:
+++        compatible:
++           const: airoha,an7583-scu
++ 
++     then:
++--- a/Documentation/devicetree/bindings/net/airoha,an7563-eth.yaml
+++++ b/Documentation/devicetree/bindings/net/airoha,an7563-eth.yaml
++@@ -23,12 +23,16 @@
++       - description: Frame engine base address
++       - description: QDMA0 base address
++       - description: QDMA1 base address
+++      - description: XSI MAC register base address
+++    minItems: 3
++ 
++   reg-names:
++     items:
++       - const: fe
++       - const: qdma0
++       - const: qdma1
+++      - const: xsi-mac
+++    minItems: 3
++ 
++   interrupts:
++     items:
++--- a/Documentation/devicetree/bindings/thermal/airoha,en7581-thermal.yaml
+++++ b/Documentation/devicetree/bindings/thermal/airoha,en7581-thermal.yaml
++@@ -4,14 +4,16 @@
++ $id: http://devicetree.org/schemas/thermal/airoha,en7581-thermal.yaml#
++ $schema: http://devicetree.org/meta-schemas/core.yaml#
++ 
++-title: Airoha EN7581 Thermal Sensor and Monitor
+++title: Airoha EN7581 and AN7563 Thermal Sensor and Monitor
++ 
++ maintainers:
++   - Christian Marangi <ansuelsmth@gmail.com>
++ 
++ properties:
++   compatible:
++-    const: airoha,en7581-thermal
+++    enum:
+++      - airoha,an7563-thermal
+++      - airoha,en7581-thermal
++ 
++   reg:
++     maxItems: 1
++@@ -24,13 +26,31 @@
++     $ref: /schemas/types.yaml#/definitions/phandle
++ 
++   '#thermal-sensor-cells':
++-    const: 0
+++    description: |
+++      Sensor ID. On AN7563, 0 is the CPU diode and 1 is the SoC sensor.
+++      On EN7581, 0 is the main ADC and 1 is the CPU ADC. Older EN7581
+++      device trees have no ID cell and expose only the main ADC.
+++    enum: [0, 1]
++ 
++ required:
++   - compatible
++   - reg
++-  - interrupts
++   - airoha,chip-scu
+++  - '#thermal-sensor-cells'
+++
+++allOf:
+++  - if:
+++      properties:
+++        compatible:
+++          const: airoha,en7581-thermal
+++    then:
+++      required:
+++        - interrupts
+++    else:
+++      properties:
+++        interrupts: false
+++        '#thermal-sensor-cells':
+++          const: 1
++ 
++ additionalProperties: false
++ 
++@@ -38,11 +58,20 @@
++   - |
++     #include <dt-bindings/interrupt-controller/arm-gic.h>
++ 
++-    thermal-sensor@1efbd800 {
+++    thermal-sensor@1efbd000 {
++         compatible = "airoha,en7581-thermal";
++         reg = <0x1efbd000 0xd5c>;
++         interrupts = <GIC_SPI 23 IRQ_TYPE_LEVEL_HIGH>;
++         airoha,chip-scu = <&chip_scu>;
++ 
++-        #thermal-sensor-cells = <0>;
+++        #thermal-sensor-cells = <1>;
+++    };
+++
+++  - |
+++    thermal-sensor@1efbd000 {
+++        compatible = "airoha,an7563-thermal";
+++        reg = <0x1efbd000 0x1000>;
+++        airoha,chip-scu = <&chip_scu>;
+++
+++        #thermal-sensor-cells = <1>;
++     };
++--- a/Documentation/devicetree/bindings/watchdog/airoha,en7581-wdt.yaml
+++++ b/Documentation/devicetree/bindings/watchdog/airoha,en7581-wdt.yaml
++@@ -14,7 +14,11 @@
++ 
++ properties:
++   compatible:
++-    const: airoha,en7581-wdt
+++    oneOf:
+++      - const: airoha,en7581-wdt
+++      - items:
+++          - const: airoha,en7523-wdt
+++          - const: airoha,en7581-wdt
++ 
++   reg:
++     maxItems: 1
+diff --git a/target/linux/airoha/patches-6.18/998-net-airoha-require-wan-down-for-qdma-switch.patch b/target/linux/airoha/patches-6.18/998-net-airoha-require-wan-down-for-qdma-switch.patch
+new file mode 100644
+index 0000000000000000000000000000000000000000..eb1a3d987a5e4d5aeae5b825472331bbbf763c34
+--- /dev/null
++++ b/target/linux/airoha/patches-6.18/998-net-airoha-require-wan-down-for-qdma-switch.patch
+@@ -0,0 +1,42 @@
++diff --git a/drivers/net/ethernet/airoha/airoha_eth.c b/drivers/net/ethernet/airoha/airoha_eth.c
++index aa0c53f..7dc0168 100644
++--- a/drivers/net/ethernet/airoha/airoha_eth.c
+++++ b/drivers/net/ethernet/airoha/airoha_eth.c
++@@ -2328,7 +2328,7 @@ module_param_named(reboot_on_wedge, airoha_an7563_reboot_on_wedge, bool, 0644);
++  * QDMA1 and CDM2 (qdma_wan.ko) and that of the LAN ports through QDMA0, on
++  * separate interrupts, and TSO needs QDMA1 (see airoha_dev_fix_features()).
++  * airoha_eth.wan_qdma1=0 on the kernel command line keeps the WAN port on
++- * QDMA0; /sys/kernel/debug/airoha_fe_stall/wan_qdma1 moves it at run time.
+++ * QDMA0; change /sys/kernel/debug/airoha_fe_stall/wan_qdma1 with WAN down.
++  */
++ static bool airoha_an7563_wan_qdma1 = true;
++ module_param_named(wan_qdma1, airoha_an7563_wan_qdma1, bool, 0444);
++@@ -2675,15 +2675,26 @@ static int airoha_an7563_wan_qdma1_set(void *data, u64 val)
++ {
++ 	struct airoha_eth *eth = data;
++ 	struct airoha_gdm_dev *dev;
+++	int ret = 0;
++ 
++ 	rtnl_lock();
++-	airoha_an7563_wan_qdma1 = !!val;
+++	if (airoha_an7563_wan_qdma1 == !!val)
+++		goto out;
+++
++ 	dev = airoha_get_wan_gdm_dev(eth);
+++	/* A busy QDMA1 qdisc may retain a GSO skb that QDMA0 cannot send. */
+++	if (dev && netif_running(netdev_from_priv(dev))) {
+++		ret = -EBUSY;
+++		goto out;
+++	}
+++
+++	airoha_an7563_wan_qdma1 = !!val;
++ 	if (dev)
++ 		airoha_dev_set_qdma(dev);
+++out:
++ 	rtnl_unlock();
++ 
++-	return 0;
+++	return ret;
++ }
++ 
++ DEFINE_DEBUGFS_ATTRIBUTE(airoha_an7563_wan_qdma1_fops,
+diff --git a/target/linux/airoha/patches-6.18/998-nvmem-keep-decoder-for-recognized-mac-cells.patch b/target/linux/airoha/patches-6.18/998-nvmem-keep-decoder-for-recognized-mac-cells.patch
+new file mode 100644
+index 0000000000000000000000000000000000000000..42ad33102ed87760ab8f4fa1df5698a286ad5ae5
+--- /dev/null
++++ b/target/linux/airoha/patches-6.18/998-nvmem-keep-decoder-for-recognized-mac-cells.patch
+@@ -0,0 +1,18 @@
++diff --git a/drivers/nvmem/layouts/u-boot-env.c b/drivers/nvmem/layouts/u-boot-env.c
++index 496b2ec..86280a1 100644
++--- a/drivers/nvmem/layouts/u-boot-env.c
+++++ b/drivers/nvmem/layouts/u-boot-env.c
++@@ -122,10 +122,11 @@ static int u_boot_env_parse_cells(struct device *dev, struct nvmem_device *nvmem
++ 			info.raw_len = strlen(value);
++ 			info.bytes = ETH_ALEN;
++ 			info.read_post_process = u_boot_env_read_post_process_ethaddr;
++-		} else {
++-			nvmem_layout_parse_mac_base(&info);
++ 		}
++ 
+++		if (!info.read_post_process)
+++			nvmem_layout_parse_mac_base(&info);
+++
++ 		nvmem_add_one_cell(nvmem, &info);
++ 	}
++ 
+diff --git a/target/linux/airoha/patches-6.18/998-pci-an7563-select-intc-and-populated-root-port.patch b/target/linux/airoha/patches-6.18/998-pci-an7563-select-intc-and-populated-root-port.patch
+new file mode 100644
+index 0000000000000000000000000000000000000000..aa64b5298c49ec3fb9c5a79475d6a214a9f2fd00
+--- /dev/null
++++ b/target/linux/airoha/patches-6.18/998-pci-an7563-select-intc-and-populated-root-port.patch
+@@ -0,0 +1,39 @@
++diff --git a/drivers/pci/controller/pcie-mediatek.c b/drivers/pci/controller/pcie-mediatek.c
++index da3f22f..28001e7 100644
++--- a/drivers/pci/controller/pcie-mediatek.c
+++++ b/drivers/pci/controller/pcie-mediatek.c
++@@ -605,9 +605,9 @@ static int mtk_pcie_init_irq_domain(struct mtk_pcie_port *port,
++ 	int ret;
++ 
++ 	/* Setup INTx */
++-	pcie_intc_node = of_get_next_child(node, NULL);
+++	pcie_intc_node = of_get_child_by_name(node, "interrupt-controller");
++ 	if (!pcie_intc_node) {
++-		dev_err(dev, "no PCIe Intc node found\n");
+++		dev_err(dev, "no PCIe INTx interrupt-controller node found\n");
++ 		return -ENODEV;
++ 	}
++ 
++@@ -1439,9 +1439,22 @@ MODULE_DEVICE_TABLE(of, mtk_pcie_ids);
++  */
++ static void an7563_pcie_retrain(struct pci_dev *dev)
++ {
+++	struct pci_host_bridge *host;
++ 	u32 lnkcap;
++ 	u16 lnksta;
++ 
+++	/* Only root ports of an AN7563 host bridge. */
+++	if (!pci_is_root_bus(dev->bus))
+++		return;
+++	host = pci_find_host_bridge(dev->bus);
+++	if (!host || !host->dev.parent ||
+++	    !of_device_is_compatible(host->dev.parent->of_node,
+++				     "airoha,an7563-pcie"))
+++		return;
+++	/* pcie_retrain_link() would wait on a port with nothing behind it. */
+++	if (!dev->subordinate || list_empty(&dev->subordinate->devices))
+++		return;
+++
++ 	pcie_capability_read_dword(dev, PCI_EXP_LNKCAP, &lnkcap);
++ 	pcie_capability_read_word(dev, PCI_EXP_LNKSTA, &lnksta);
++ 	if ((lnksta & PCI_EXP_LNKSTA_CLS) >= (lnkcap & PCI_EXP_LNKCAP_SLS))
+diff --git a/target/linux/airoha/patches-6.18/998-thermal-airoha-propagate-regmap-errors.patch b/target/linux/airoha/patches-6.18/998-thermal-airoha-propagate-regmap-errors.patch
+new file mode 100644
+index 0000000000000000000000000000000000000000..9535b97a923dfda9bfebc2dd8d9974be01bd38b9
+--- /dev/null
++++ b/target/linux/airoha/patches-6.18/998-thermal-airoha-propagate-regmap-errors.patch
+@@ -0,0 +1,322 @@
++diff --git a/drivers/thermal/airoha_thermal.c b/drivers/thermal/airoha_thermal.c
++index 242e5fa..6a74cf1 100644
++--- a/drivers/thermal/airoha_thermal.c
+++++ b/drivers/thermal/airoha_thermal.c
++@@ -326,43 +326,61 @@ static const unsigned int an7583_thermal_offset[AN7583_ADC_MUX_MAX] = {
++ 	[AN7583_CPU_TEMP_SENSOR] = 344,
++ };
++ 
++-static int airoha_get_thermal_ADC(struct airoha_thermal_priv *priv)
+++static int airoha_get_thermal_ADC(struct airoha_thermal_priv *priv, int *val)
++ {
++-	u32 val;
+++	u32 value;
+++	int ret;
+++
+++	ret = regmap_field_read(priv->chip_scu_fields[AIROHA_THERMAL_DOUT_TADC],
+++				&value);
+++	if (ret)
+++		return ret;
++ 
++-	regmap_field_read(priv->chip_scu_fields[AIROHA_THERMAL_DOUT_TADC],
++-			  &val);
++-	return val;
+++	*val = value;
+++	return 0;
++ }
++ 
++-static bool airoha_thermal_mux_holds(struct airoha_thermal_priv *priv,
++-				     int tdac_idx, int sensor_idx)
+++static int airoha_thermal_mux_holds(struct airoha_thermal_priv *priv,
+++				    int tdac_idx, int sensor_idx)
++ {
++ 	unsigned int val;
+++	int ret;
++ 
++-	if (regmap_field_read(priv->chip_scu_fields[AIROHA_THERMAL_MUX_TADC], &val) ||
++-	    val != tdac_idx)
++-		return false;
+++	ret = regmap_field_read(priv->chip_scu_fields[AIROHA_THERMAL_MUX_TADC],
+++				&val);
+++	if (ret)
+++		return ret;
+++	if (val != tdac_idx)
+++		return 0;
++ 
++ 	if (sensor_idx == AIROHA_THERMAL_NO_MUX_SENSOR)
++-		return true;
+++		return 1;
++ 
++-	return !regmap_field_read(priv->chip_scu_fields[AIROHA_THERMAL_MUX_SENSOR], &val) &&
++-	       val == sensor_idx;
+++	ret = regmap_field_read(priv->chip_scu_fields[AIROHA_THERMAL_MUX_SENSOR],
+++				&val);
+++	if (ret)
+++		return ret;
+++
+++	return val == sensor_idx;
++ }
++ 
++-static void airoha_set_thermal_mux(struct airoha_thermal_priv *priv,
++-				   int tdac_idx, int sensor_idx)
+++static int airoha_set_thermal_mux(struct airoha_thermal_priv *priv,
+++				  int tdac_idx, int sensor_idx)
++ {
++ 	int tries = AIROHA_THERMAL_MUX_TRIES;
++ 	u32 pllrg;
+++	int ret, restore_ret;
++ 
++ 	/* Save PLLRG current value */
++-	regmap_read(priv->chip_scu, EN7581_PLLRG_PROTECT, &pllrg);
+++	ret = regmap_read(priv->chip_scu, EN7581_PLLRG_PROTECT, &pllrg);
+++	if (ret)
+++		return ret;
++ 
++ 	/* Give access to Thermal regs */
++-	regmap_write(priv->chip_scu, EN7581_PLLRG_PROTECT,
++-		     priv->pllrg_protect);
+++	ret = regmap_write(priv->chip_scu, EN7581_PLLRG_PROTECT,
+++			   priv->pllrg_protect);
+++	if (ret)
+++		goto restore_protect;
++ 
++ 	/*
++ 	 * Configure Thermal Sensor mux to sensor_idx and Thermal ADC mux to
++@@ -370,18 +388,33 @@ static void airoha_set_thermal_mux(struct airoha_thermal_priv *priv,
++ 	 * (if not supported, sensor_idx is AIROHA_THERMAL_NO_MUX_SENSOR)
++ 	 */
++ 	do {
++-		if (sensor_idx != AIROHA_THERMAL_NO_MUX_SENSOR)
++-			regmap_field_write(priv->chip_scu_fields[AIROHA_THERMAL_MUX_SENSOR],
++-					   sensor_idx);
++-		regmap_field_write(priv->chip_scu_fields[AIROHA_THERMAL_MUX_TADC],
++-				   tdac_idx);
++-	} while (!airoha_thermal_mux_holds(priv, tdac_idx, sensor_idx) && --tries);
+++		if (sensor_idx != AIROHA_THERMAL_NO_MUX_SENSOR) {
+++			ret = regmap_field_write(priv->chip_scu_fields[AIROHA_THERMAL_MUX_SENSOR],
+++						 sensor_idx);
+++			if (ret)
+++				break;
+++		}
+++		ret = regmap_field_write(priv->chip_scu_fields[AIROHA_THERMAL_MUX_TADC],
+++					 tdac_idx);
+++		if (ret)
+++			break;
+++		ret = airoha_thermal_mux_holds(priv, tdac_idx, sensor_idx);
+++	} while (!ret && --tries);
+++	if (ret >= 0)
+++		ret = ret ? 0 : -EAGAIN;
++ 
++-	/* Restore PLLRG value on exit */
++-	regmap_write(priv->chip_scu, EN7581_PLLRG_PROTECT, pllrg);
+++restore_protect:
+++	/* Restore PLLRG value on every exit after a successful save */
+++	restore_ret = regmap_write(priv->chip_scu, EN7581_PLLRG_PROTECT, pllrg);
+++	if (ret)
+++		return ret;
+++	if (restore_ret)
+++		return restore_ret;
++ 
++ 	/* Sleep 10 ms for Thermal ADC to enable */
++ 	usleep_range(10 * USEC_PER_MSEC, 11 * USEC_PER_MSEC);
+++
+++	return 0;
++ }
++ 
++ static int en7581_thermal_read_adc(struct airoha_thermal_priv *priv, int sensor,
++@@ -390,10 +423,8 @@ static int en7581_thermal_read_adc(struct airoha_thermal_priv *priv, int sensor,
++ 	u32 val;
++ 	int ret;
++ 
++-	if (sensor != EN7581_TADC_CPU) {
++-		*value = airoha_get_thermal_ADC(priv);
++-		return 0;
++-	}
+++	if (sensor != EN7581_TADC_CPU)
+++		return airoha_get_thermal_ADC(priv, value);
++ 
++ 	ret = regmap_read(priv->chip_scu, EN7581_DOUT_TADC_CPU, &val);
++ 	if (ret)
++@@ -523,21 +554,30 @@ static irqreturn_t en7581_thermal_irq(int irq, void *data)
++ 	return IRQ_HANDLED;
++ }
++ 
++-static void en7581_thermal_setup_adc_val(struct device *dev,
++-					 struct airoha_thermal_priv *priv)
+++static int en7581_thermal_setup_adc_val(struct device *dev,
+++					struct airoha_thermal_priv *priv)
++ {
++-	u32 efuse_calib_info = 0;
++-	u32 cpu_sensor = 0;
+++	u32 efuse_calib_info;
+++	u32 cpu_sensor;
+++	int ret;
++ 
++ 	/* Setup Thermal Sensor to ADC mode and setup the mux to DIODE1 */
++-	airoha_set_thermal_mux(priv, EN7581_SCU_THERMAL_MUX_DIODE1,
++-			       AIROHA_THERMAL_NO_MUX_SENSOR);
+++	ret = airoha_set_thermal_mux(priv, EN7581_SCU_THERMAL_MUX_DIODE1,
+++				     AIROHA_THERMAL_NO_MUX_SENSOR);
+++	if (ret)
+++		return ret;
++ 
++-	regmap_read(priv->map, EN7581_EFUSE_TEMP_OFFSET_REG, &efuse_calib_info);
+++	ret = regmap_read(priv->map, EN7581_EFUSE_TEMP_OFFSET_REG,
+++			  &efuse_calib_info);
+++	if (ret)
+++		return ret;
++ 	if (efuse_calib_info) {
++ 		priv->default_offset = FIELD_GET(EN7581_EFUSE_TEMP_OFFSET, efuse_calib_info);
++ 		/* Different slope are applied if the sensor is used for CPU or for package */
++-		regmap_read(priv->map, EN7581_EFUSE_TEMP_CPU_SENSOR_REG, &cpu_sensor);
+++		ret = regmap_read(priv->map, EN7581_EFUSE_TEMP_CPU_SENSOR_REG,
+++				  &cpu_sensor);
+++		if (ret)
+++			return ret;
++ 		if (cpu_sensor) {
++ 			priv->default_slope = EN7581_SLOPE_X100_DIO_DEFAULT;
++ 			priv->init_temp = EN7581_INIT_TEMP_FTK_X10;
++@@ -546,11 +586,15 @@ static void en7581_thermal_setup_adc_val(struct device *dev,
++ 			priv->init_temp = EN7581_INIT_TEMP_CPK_X10;
++ 		}
++ 	} else {
++-		priv->default_offset = airoha_get_thermal_ADC(priv);
+++		ret = airoha_get_thermal_ADC(priv, &priv->default_offset);
+++		if (ret)
+++			return ret;
++ 		priv->default_slope = EN7581_SLOPE_X100_DIO_DEFAULT;
++ 		priv->init_temp = EN7581_INIT_TEMP_NONK_X10;
++ 		dev_info(dev, "missing thermal calibration EFUSE, using non calibrated value\n");
++ 	}
+++
+++	return 0;
++ }
++ 
++ static int en7581_thermal_setup_cpu_adc(struct device *dev,
++@@ -735,7 +779,9 @@ static int en7581_thermal_probe(struct platform_device *pdev,
++ 		return ret;
++ 
++ 	en7581_thermal_setup_monitor(priv);
++-	en7581_thermal_setup_adc_val(dev, priv);
+++	ret = en7581_thermal_setup_adc_val(dev, priv);
+++	if (ret)
+++		return ret;
++ 	of_property_read_u32(dev->of_node, "#thermal-sensor-cells", &sensor_cells);
++ 	if (sensor_cells) {
++ 		ret = en7581_thermal_setup_cpu_adc(dev, priv);
++@@ -776,10 +822,21 @@ static int en7581_thermal_post_probe(struct platform_device *pdev)
++ static int an7583_thermal_read_diode(struct airoha_thermal_priv *priv,
++ 				     int diode, int sensor_idx, int *val)
++ {
++-	airoha_set_thermal_mux(priv, diode, sensor_idx);
++-	*val = airoha_get_thermal_ADC(priv);
+++	int ret;
+++
+++	ret = airoha_set_thermal_mux(priv, diode, sensor_idx);
+++	if (ret)
+++		return ret;
+++
+++	ret = airoha_get_thermal_ADC(priv, val);
+++	if (ret)
+++		return ret;
+++
+++	ret = airoha_thermal_mux_holds(priv, diode, sensor_idx);
+++	if (ret < 0)
+++		return ret;
++ 
++-	return airoha_thermal_mux_holds(priv, diode, sensor_idx) ? 0 : -EAGAIN;
+++	return ret ? 0 : -EAGAIN;
++ }
++ 
++ static int an7583_thermal_read_diodes(struct airoha_thermal_priv *priv,
++@@ -969,10 +1026,16 @@ static int an7563_thermal_read_adc(struct airoha_thermal_priv *priv,
++ {
++ 	int min_value = INT_MAX, max_value = INT_MIN, sum = 0, value, i;
++ 	int mux = an7563_thermal_mux[sensor];
+++	int ret;
+++
+++	ret = airoha_set_thermal_mux(priv, mux, AIROHA_THERMAL_NO_MUX_SENSOR);
+++	if (ret)
+++		return ret;
++ 
++-	airoha_set_thermal_mux(priv, mux, AIROHA_THERMAL_NO_MUX_SENSOR);
++ 	for (i = 0; i < AIROHA_MAX_SAMPLES; i++) {
++-		value = airoha_get_thermal_ADC(priv);
+++		ret = airoha_get_thermal_ADC(priv, &value);
+++		if (ret)
+++			return ret;
++ 		min_value = min(value, min_value);
++ 		max_value = max(value, max_value);
++ 		sum += value;
++@@ -980,8 +1043,11 @@ static int an7563_thermal_read_adc(struct airoha_thermal_priv *priv,
++ 	/* Drop min and max and average the remaining samples */
++ 	*val = (sum - min_value - max_value) / (AIROHA_MAX_SAMPLES - 2);
++ 
++-	return airoha_thermal_mux_holds(priv, mux, AIROHA_THERMAL_NO_MUX_SENSOR) ?
++-	       0 : -EAGAIN;
+++	ret = airoha_thermal_mux_holds(priv, mux, AIROHA_THERMAL_NO_MUX_SENSOR);
+++	if (ret < 0)
+++		return ret;
+++
+++	return ret ? 0 : -EAGAIN;
++ }
++ 
++ static int an7563_thermal_get_temp(struct thermal_zone_device *tz, int *temp)
++@@ -1019,7 +1085,7 @@ static int an7563_thermal_probe(struct platform_device *pdev,
++ 	struct device *dev = &pdev->dev;
++ 	void __iomem *base;
++ 	u32 pllrg, efuse;
++-	int i, ret;
+++	int i, ret, restore_ret;
++ 
++ 	base = devm_platform_ioremap_resource(pdev, 0);
++ 	if (IS_ERR(base))
++@@ -1055,16 +1121,38 @@ static int an7563_thermal_probe(struct platform_device *pdev,
++ 	}
++ 
++ 	/* Reset the TADC and set its mode, as the vendor SDK does */
++-	regmap_read(priv->chip_scu, EN7581_PLLRG_PROTECT, &pllrg);
++-	regmap_write(priv->chip_scu, EN7581_PLLRG_PROTECT, priv->pllrg_protect);
++-	regmap_update_bits(priv->chip_scu, AN7563_MUX_TADC, AN7563_TADC_RST, 0);
++-	regmap_update_bits(priv->chip_scu, AN7563_MUX_TADC, AN7563_TADC_RST,
++-			   AN7563_TADC_RST);
++-	regmap_update_bits(priv->chip_scu, AN7563_MUX_TADC,
++-			   AN7563_TADC_MODE_MASK, AN7563_TADC_MODE);
++-	regmap_write(priv->chip_scu, EN7581_PLLRG_PROTECT, pllrg);
++-
++-	regmap_read(priv->map, EN7581_EFUSE_TEMP_OFFSET_REG, &efuse);
+++	ret = regmap_read(priv->chip_scu, EN7581_PLLRG_PROTECT, &pllrg);
+++	if (ret)
+++		return ret;
+++
+++	ret = regmap_write(priv->chip_scu, EN7581_PLLRG_PROTECT,
+++			   priv->pllrg_protect);
+++	if (ret)
+++		goto restore_protect;
+++
+++	ret = regmap_update_bits(priv->chip_scu, AN7563_MUX_TADC,
+++				 AN7563_TADC_RST, 0);
+++	if (ret)
+++		goto restore_protect;
+++
+++	ret = regmap_update_bits(priv->chip_scu, AN7563_MUX_TADC,
+++				 AN7563_TADC_RST, AN7563_TADC_RST);
+++	if (ret)
+++		goto restore_protect;
+++
+++	ret = regmap_update_bits(priv->chip_scu, AN7563_MUX_TADC,
+++				 AN7563_TADC_MODE_MASK, AN7563_TADC_MODE);
+++
+++restore_protect:
+++	restore_ret = regmap_write(priv->chip_scu, EN7581_PLLRG_PROTECT, pllrg);
+++	if (ret)
+++		return ret;
+++	if (restore_ret)
+++		return restore_ret;
+++
+++	ret = regmap_read(priv->map, EN7581_EFUSE_TEMP_OFFSET_REG, &efuse);
+++	if (ret)
+++		return ret;
++ 	if (efuse) {
++ 		priv->sensor_offset[0] = efuse & 0xffff;
++ 		priv->sensor_offset[1] = efuse >> 16;
+diff --git a/target/linux/generic/pending-6.18/809-04-nvmem-layouts-u-boot-env-support-mac-base-cells.patch b/target/linux/generic/pending-6.18/809-04-nvmem-layouts-u-boot-env-support-mac-base-cells.patch
+new file mode 100644
+index 0000000000000000000000000000000000000000..e7fbdf4f99faa4b70d4c888a4056f9fbe9e70986
+--- /dev/null
++++ b/target/linux/generic/pending-6.18/809-04-nvmem-layouts-u-boot-env-support-mac-base-cells.patch
+@@ -0,0 +1,26 @@
++From: Pavel Bragin <pabragin@yandex.ru>
++Subject: [PATCH] nvmem: layouts: u-boot-env: support mac-base cells
++
++The layout converts only the variable named "ethaddr" into a binary MAC
++address. Vendors keep further addresses under other names: Xiaomi stores
++the WAN address of the BE5000 as "ethaddr_wan". Run the shared mac-base
++parser on every other cell, so a cell node with compatible = "mac-base"
++turns an ASCII, hex or raw value into a MAC address the same way the
++fixed-layout and ascii-env layouts do.
++
++Signed-off-by: Pavel Bragin <pabragin@yandex.ru>
++---
++ drivers/nvmem/layouts/u-boot-env.c | 2 ++
++ 1 file changed, 2 insertions(+)
++
++--- a/drivers/nvmem/layouts/u-boot-env.c
+++++ b/drivers/nvmem/layouts/u-boot-env.c
++@@ -78,6 +78,8 @@
++ 			info.raw_len = strlen(value);
++ 			info.bytes = ETH_ALEN;
++ 			info.read_post_process = u_boot_env_read_post_process_ethaddr;
+++		} else {
+++			nvmem_layout_parse_mac_base(&info);
++ 		}
++ 
++ 		nvmem_add_one_cell(nvmem, &info);

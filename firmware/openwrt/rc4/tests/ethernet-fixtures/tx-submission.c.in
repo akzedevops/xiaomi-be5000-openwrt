@@ -1,0 +1,118 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
+
+#include <assert.h>
+#include <stdint.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <string.h>
+typedef uint32_t u32;
+typedef uint16_t u16;
+typedef uintptr_t dma_addr_t;
+typedef int netdev_tx_t;
+#define NETDEV_TX_OK 0
+#define NETDEV_TX_BUSY 1
+#define CHECKSUM_PARTIAL 1
+#define DMA_TO_DEVICE 1
+#define WARN_ON_ONCE(x) (x)
+#define unlikely(x) (x)
+#define FIELD_PREP(mask,x) ((u32)(x))
+#define cpu_to_le32(x) (x)
+#define WRITE_ONCE(x,y) ((x)=(y))
+#define spin_lock_bh(x) ((void)0)
+#define spin_unlock_bh(x) ((void)0)
+#define dma_wmb() ((void)0)
+#define QDMA_ETH_TXMSG_FPORT_MASK 1
+#define QDMA_ETH_TXMSG_METER_MASK 2
+#define QDMA_DESC_LEN_MASK 3
+#define QDMA_DESC_NEXT_ID_MASK 4
+#define QDMA_ETH_TXMSG_SP_TAG_MASK 5
+#define TX_RING_CPU_IDX_MASK 6
+#define REG_TX_CPU_IDX(x) (x)
+struct list_head {struct list_head *next,*prev;};
+#define list_first_entry(h,t,m) ((t *)((char *)(h)->next - offsetof(t,m)))
+static void list_del_init(struct list_head *n) {n->prev->next=n->next;n->next->prev=n->prev;n->next=n->prev=n;}
+static void add_tail(struct list_head *h,struct list_head *n) {n->prev=h->prev;n->next=h;h->prev->next=n;h->prev=n;}
+struct netdev_queue {int stopped,sent;};
+struct net_device {unsigned features;struct {void *parent;} dev;struct {int tx_packets,tx_bytes,tx_dropped;} stats;struct netdev_queue tx;};
+typedef unsigned skb_frag_t;
+struct sk_buff {struct {unsigned nr_frags,gso_type,gso_size;skb_frag_t frags[4];} sh;unsigned csum_offset;void *data;unsigned len;int ip_summed;struct net_device *dev;};
+enum airoha_dma_map_type {AIROHA_DMA_UNMAPPED,AIROHA_DMA_MAP_SINGLE,AIROHA_DMA_MAP_PAGE};
+struct airoha_queue_entry {bool tx_report_pending;struct list_head list;struct sk_buff *skb;dma_addr_t dma_addr;unsigned dma_len;enum airoha_dma_map_type dma_type;};
+struct airoha_qdma_desc {u32 ctrl,addr,data,msg0,msg1,msg2,msg3;};
+struct airoha_queue {int head,lock,queued,ndesc,free_thr;bool txq_stopped,flushing;struct list_head tx_list;struct airoha_queue_entry *entry;struct airoha_qdma_desc *desc;};
+struct airoha_eth; struct airoha_qdma {struct airoha_eth *eth;struct airoha_queue q_tx[1];};
+struct port {int id;};
+struct airoha_gdm_dev {struct port *port;int txq_lock[1];} gdm;
+static int frees,maps,notify, map_error;
+static void *netdev_priv(struct net_device *dev) {return &gdm;}
+static struct netdev_queue *skb_get_tx_queue(struct net_device *d,struct sk_buff *s){return &d->tx;}
+static int skb_get_queue_mapping(struct sk_buff *s){return 0;}
+static int skb_linearize(struct sk_buff *s){return 0;}
+static int skb_checksum_help(struct sk_buff *s){return 0;}
+static int airoha_get_dsa_tag(struct sk_buff *s,struct net_device *d){s->len-=4;return 0;}
+static dma_addr_t dma_map_single(void *d,void *p,unsigned n,int dir){maps++;return map_error?0:0x80000000+maps*2048;}
+static int dma_mapping_error(void *d,dma_addr_t a){return !a;}
+static void dev_kfree_skb_any(struct sk_buff *s){frees++;}
+static void netif_tx_stop_queue(struct netdev_queue *q){q->stopped=1;}
+static void netdev_tx_sent_queue(struct netdev_queue *q,unsigned n){q->sent++;}
+static void skb_tx_timestamp(struct sk_buff *s){}
+static void airoha_qdma_rmw(struct airoha_qdma *q,int r,u32 m,u32 v){notify++;}
+
+#define NETIF_F_SG 1
+typedef u16 __sum16;
+typedef u16 __be16;
+#define __force
+#define SKB_GSO_TCPV4 1
+#define SKB_GSO_TCPV6 2
+#define QDMA_ETH_TXMSG_TSO_MASK 0x10
+#define QDMA_ETH_TXMSG_TCO_MASK 0x20
+#define QDMA_ETH_TXMSG_ICO_MASK 0x40
+#define QDMA_ETH_TXMSG_UCO_MASK 0x80
+#define QDMA_DESC_MORE_MASK (1U<<20)
+#define skb_shinfo(s) (&(s)->sh)
+#define cpu_to_be16(x) __builtin_bswap16((u16)(x))
+static struct {__sum16 check;} tcp;
+static int cows,frag_maps,fail_frag,unmaps;
+#define skb_cow_head(s,n) (cows++,0)
+#define skb_is_gso(s) ((s)->sh.gso_size)
+#define tcp_hdr(s) (&tcp)
+#define skb_checksum_start(s) ((char *)&tcp.check)
+#define skb_headlen(s) ((s)->len)
+#define skb_frag_size(f) (*(f))
+#define skb_frag_dma_map(...) (++frag_maps==fail_frag?0:(dma_addr_t)(0x1234+frag_maps))
+#define LIST_HEAD(name) struct list_head name={&name,&name}
+#define list_empty(h) ((h)->next==(h))
+#define list_del(n) list_del_init(n)
+#define list_move_tail(n,h) do{list_del_init(n);add_tail(h,n);}while(0)
+#define list_for_each_entry(pos,h,m) for(pos=list_first_entry(h,typeof(*pos),m);&pos->m!=(h);pos=list_first_entry(&pos->m,typeof(*pos),m))
+#define list_for_each_entry_safe(pos,tmp,h,m) for(pos=list_first_entry(h,typeof(*pos),m),tmp=list_first_entry(&pos->m,typeof(*pos),m);&pos->m!=(h);pos=tmp,tmp=list_first_entry(&pos->m,typeof(*pos),m))
+static void list_splice(struct list_head *from,struct list_head *to) {
+    struct list_head *first=from->next,*last=from->prev;
+    first->prev=to;last->next=to->next;to->next->prev=last;to->next=first;
+}
+static void airoha_unmap_xmit_buf(struct airoha_eth *eth,struct airoha_queue_entry *e){
+    assert(e->dma_type!=AIROHA_DMA_UNMAPPED);unmaps++;e->dma_type=AIROHA_DMA_UNMAPPED;
+}
+/* SOURCE static netdev_tx_t airoha_an7563_dev_xmit( */
+int main(void){
+    struct airoha_qdma dma={};struct airoha_queue *q=&dma.q_tx[0];
+    struct airoha_queue_entry e[6]={};struct airoha_qdma_desc desc[6]={};
+    struct net_device dev={.features=NETIF_F_SG};struct port port={.id=2};
+    struct sk_buff s={.dev=&dev,.len=1500,.ip_summed=CHECKSUM_PARTIAL,
+                     .sh={.nr_frags=2,.gso_type=SKB_GSO_TCPV4,.gso_size=500,.frags={500,500}}};
+    gdm.port=&port;q->ndesc=6;q->entry=e;q->desc=desc;q->free_thr=3;
+    q->tx_list.next=q->tx_list.prev=&q->tx_list;
+    for(int i=0;i<6;i++)add_tail(&q->tx_list,&e[i].list);
+    fail_frag=2;
+    assert(airoha_an7563_dev_xmit(&s,&dev,&dma)==NETDEV_TX_OK);
+    assert(!q->queued && !notify && frees==1 && unmaps==2 && !e[1].skb);
+    assert(q->tx_list.next==&e[0].list && e[0].list.next==&e[1].list);
+    s.len=1500;fail_frag=0;
+    assert(airoha_an7563_dev_xmit(&s,&dev,&dma)==NETDEV_TX_OK);
+    assert(q->queued==3 && q->head==3 && notify==1 && dev.tx.sent==1);
+    assert(!e[0].skb && !e[1].skb && e[2].skb==&s && tcp.check==cpu_to_be16(500));
+    struct sk_buff retry=s; retry.len=1500; int prev_cows=cows,prev_maps=maps;
+    for(int i=0;i<500;i++) assert(airoha_an7563_dev_xmit(&retry,&dev,&dma)==NETDEV_TX_BUSY);
+    assert(q->queued==3 && cows==prev_cows && prev_maps==maps && retry.len==1500 && notify==1);
+    assert(q->txq_stopped && dev.tx.stopped);
+}

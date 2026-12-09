@@ -1,0 +1,7 @@
+diff --git a/version b/version
+new file mode 100644
+index 0000000000000000000000000000000000000000..a29dad4f7349965fa72bc801b8c866a57af03dba
+--- /dev/null
++++ b/version
+@@ -0,0 +1 @@
++r39061-215d0527ca-dma-l1-audit-rc4-mt76-e64dbfa6

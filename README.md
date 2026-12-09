@@ -2,6 +2,8 @@
 
 **English** · [Русский](README.ru.md)
 
+**Fork release — RC4.** Download the [plain and full firmware, source capsule and signed package feed](https://github.com/akzedevops/xiaomi-be5000-openwrt/releases/tag/be5000-openwrt-20261209-rc4). The [RC4 change log and hardware results](docs/en/rc4.md) cover the upstream rebase, retained board fixes and Ethernet rollback. The installation guide below also documents earlier builds.
+
 > [!IMPORTANT]
 > **TL;DR.** This repository shows how to install OpenWrt on the Xiaomi BE5000 with only root SSH access, and how to recover the router over UART if the bootloader is broken.
 > - **Three steps:** one command on the computer, one file upload in the browser, Wi-Fi setup. The installer checks the flash chip first: the bootloader here knows 57 NAND chips, including the **Winbond W25N01KV** that the xinyooo and X-WRT bootloaders crash on (`PANIC at PC : 0x810017a9`).

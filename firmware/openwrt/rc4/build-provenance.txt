@@ -1,0 +1,9 @@
+Revision r39061-215d0527ca-dma-l1-audit-rc4-mt76-e64dbfa6
+Kernel APK 6.18.66~8ff753b8b00afee23b121556213feb50-r1
+Kernel modules configured 1270
+Standard clean world build with isolated downloaded-source cache
+Ubuntu clang version 21.1.8 (6ubuntu1)
+go version go1.27.4 linux/amd64
+gcc (Ubuntu 15.2.0-16ubuntu1) 15.2.0
+GNU Make 4.4.1
+Linux 7.0.0-43-generic x86_64

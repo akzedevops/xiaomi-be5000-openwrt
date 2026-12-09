@@ -1,0 +1,36 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
+
+#include <assert.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <setjmp.h>
+struct mt76_dev {int lock;struct {void *an7552;} mmio;};
+struct mt7996_dev {struct mt76_dev mt76;struct {bool shutdown;} recovery;int dump_work,reset_work;};
+struct pci_dev {struct mt76_dev *data;};
+#define container_of(p,t,m) ((t *)((char *)(p)-offsetof(t,m)))
+#define WRITE_ONCE(x,v) ((x)=(v))
+static struct mt7996_dev d;
+static int events,fail;
+static jmp_buf escape;
+static struct mt76_dev *pci_get_drvdata(struct pci_dev *p){return p->data;}
+static void cancel_work_sync(int *work){
+ assert(d.recovery.shutdown);
+ assert(work==(events==0?&d.dump_work:&d.reset_work));assert(events<2);events++;
+}
+static void an7552_npu_shutdown(void *ctx){assert(events++==2);if(fail)longjmp(escape,1);}
+static void mt7996_wfsys_reset(struct mt7996_dev *dev){assert(events++==3);}
+static void pci_clear_master(struct pci_dev *p){assert(!p->data || events==4);events++;}
+#define spin_lock_bh(x) ((void)(x))
+#define spin_unlock_bh(x) ((void)(x))
+
+/* SOURCE void mt7996_quiesce_recovery( */
+
+/* SOURCE static void mt7996_pci_main_shutdown( */
+
+int main(void){struct pci_dev p={.data=&d.mt76};
+ mt7996_pci_main_shutdown(&p);assert(events==5 && d.recovery.shutdown);
+ events=0;fail=1;d.recovery.shutdown=false;
+ if(!setjmp(escape)){mt7996_pci_main_shutdown(&p);assert(0);}
+ assert(events==3 && d.recovery.shutdown); /* fence failure: no radio reset/clear-master */
+ p.data=NULL;events=0;mt7996_pci_main_shutdown(&p);assert(events==1);
+ return 0;}

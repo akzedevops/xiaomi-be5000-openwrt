@@ -1,0 +1,31 @@
+test_absent_module_and_keep_preserves_old_before_clean_restore (__main__.UpgradeTests.test_absent_module_and_keep_preserves_old_before_clean_restore) ... ok
+test_commit_failure_retains_last_verified_archive (__main__.UpgradeTests.test_commit_failure_retains_last_verified_archive) ... ok
+test_direct_write_does_not_bypass_quiesce_guard (__main__.UpgradeTests.test_direct_write_does_not_bypass_quiesce_guard) ... ok
+test_durable_readback_corruption_does_not_erase_or_arm (__main__.UpgradeTests.test_durable_readback_corruption_does_not_erase_or_arm) ... ok
+test_failed_archive_write_and_publish_do_not_erase (__main__.UpgradeTests.test_failed_archive_write_and_publish_do_not_erase) ... ok
+test_failed_rotation_keeps_old_dir_and_recovers_on_next_boot (__main__.UpgradeTests.test_failed_rotation_keeps_old_dir_and_recovers_on_next_boot) ... ok
+test_failsafe_handoff_supplies_config_without_environment (__main__.UpgradeTests.test_failsafe_handoff_supplies_config_without_environment) ... ok
+test_first_stage_failed_removal_stops_before_stage2 (__main__.UpgradeTests.test_first_stage_failed_removal_stops_before_stage2) ... ok
+test_first_stage_unloads_module_before_staging_and_writing (__main__.UpgradeTests.test_first_stage_unloads_module_before_staging_and_writing) ... ok
+test_fresh_no_keep_creates_overlay_after_fit (__main__.UpgradeTests.test_fresh_no_keep_creates_overlay_after_fit) ... ok
+test_fresh_volume_is_initialized_before_keep_write (__main__.UpgradeTests.test_fresh_volume_is_initialized_before_keep_write) ... ok
+test_incomplete_overlay_and_legacy_archive_block_write (__main__.UpgradeTests.test_incomplete_overlay_and_legacy_archive_block_write) ... ok
+test_interrupted_completed_cleanup_retries_without_restoring (__main__.UpgradeTests.test_interrupted_completed_cleanup_retries_without_restoring) ... ok
+test_interrupted_unarmed_staging_is_retryable (__main__.UpgradeTests.test_interrupted_unarmed_staging_is_retryable) ... ok
+test_legacy_flat_rootfs_data_is_not_treated_as_empty (__main__.UpgradeTests.test_legacy_flat_rootfs_data_is_not_treated_as_empty) ... ok
+test_no_keep_resets_only_after_fit_write (__main__.UpgradeTests.test_no_keep_resets_only_after_fit_write) ... ok
+test_no_keep_writer_failure_keeps_existing_data (__main__.UpgradeTests.test_no_keep_writer_failure_keeps_existing_data) ... ok
+test_other_board_retains_nonfatal_pre_hook_behavior (__main__.UpgradeTests.test_other_board_retains_nonfatal_pre_hook_behavior) ... ok
+test_pending_transaction_blocks_subsequent_upgrade (__main__.UpgradeTests.test_pending_transaction_blocks_subsequent_upgrade) ... ok
+test_restore_failure_keeps_archive_and_old_dir (__main__.UpgradeTests.test_restore_failure_keeps_archive_and_old_dir) ... ok
+test_rmmod_success_without_removing_module_is_rejected (__main__.UpgradeTests.test_rmmod_success_without_removing_module_is_rejected) ... ok
+test_unarmed_journal_with_retired_upper_is_ambiguous (__main__.UpgradeTests.test_unarmed_journal_with_retired_upper_is_ambiguous) ... ok
+test_unexpected_root_mount_cannot_consume_archive (__main__.UpgradeTests.test_unexpected_root_mount_cannot_consume_archive) ... ok
+test_unmount_failure_blocks_fit_with_old_files_intact (__main__.UpgradeTests.test_unmount_failure_blocks_fit_with_old_files_intact) ... ok
+test_volume_layout_corrupt_read_only_foreign_or_interrupted_blocks_upgrade (__main__.UpgradeTests.test_volume_layout_corrupt_read_only_foreign_or_interrupted_blocks_upgrade) ... ok
+test_write_failure_retains_archive_and_old_overlay (__main__.UpgradeTests.test_write_failure_retains_archive_and_old_overlay) ... ok
+
+----------------------------------------------------------------------
+Ran 26 tests in 4.020s
+
+OK

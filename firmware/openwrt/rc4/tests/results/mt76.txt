@@ -1,0 +1,34 @@
+Host compiler: 15.2.0
+PASS l1
+PASS l1-firmware-handshake-timeout: L1 abort, completed full recovery (1 attempt), then successful L1 retry
+PASS shutdown: no full reset queued and stale queued work ignored
+PASS permanent failure: all 10 full retries terminate, forwarding ineligible
+PASS native-failure-on-first-full-retry: L1 abort, completed full recovery (2 attempts), then successful L1 retry
+PASS dma
+PASS mt7992-wed desc-errptr RRO_RXDMAD_C, clean subsequent probe and removal
+PASS mt7992-wed entry RRO_RXDMAD_C, clean subsequent probe and removal
+PASS mt7992-wed pool RRO_RXDMAD_C, clean subsequent probe and removal
+372 passed, 0 failed
+PASS irq
+PASS dual radio registration failure
+PASS shared-line registration failure
+PASS early radio registration failure
+PASS NPU RX setup failure after DMA allocation
+PASS shutdown
+PASS qdma-teardown
+PASS radio-shutdown
+PASS tx-completions
+PASS tx-submission
+PASS mlo959
+PASS out-of-range-wcid
+PASS missing-station
+PASS missing-station-vif
+12/12 checks passed
+PASS mpdu991
+PASS: RX allocation failure, continuation skipping and poll boundaries
+PASS 995 negative control rejected early radio DMA before native rings
+PASS l1-abort-negative
+PASS l1-firmware-handshake-timeout: L1 abort, completed full recovery (1 attempt), then successful L1 retry
+EXPECTED FAIL: shutdown-during-recovery: assertion at line 1798: l1_dma_starts == 0
+EXPECTED FAIL: permanent-native-failure: assertion at line 1798: l1_dma_starts == 0
+EXPECTED FAIL: native-failure-on-first-full-retry: assertion at line 1798: l1_dma_starts == 0
