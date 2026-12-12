@@ -2,7 +2,17 @@
 
 **English** · [Русский](README.ru.md)
 
+**[Download r11 • Linux 7.3.8 • Plain and Full](https://github.com/akzedevops/xiaomi-be5000-openwrt/releases/tag/be5000-openwrt-20261212-r11)**
+
+This fork’s stable release brings updated MT7992 Wi-Fi and AN7552 offload handling, Ethernet and PPE fixes, previous-boot logs, a signed module feed and explicit settings confirmation. Full was upgraded from r6 over Ethernet on one BE5000. Plain passed offline checks. Full includes Argon and AmneziaWG. Both omit Xray.
+
+**Read the [r11 upgrade and recovery notes](docs/en/r11.md) first.** Save your settings off-device. Run `be5000-confirm-upgrade` only after checking the restored system. These are sysupgrade images for compatible OpenWrt installations. The original stock installer below downloads Pabragin’s builds.
+
+### Earlier fork release
+
 **RC5.1 for Xiaomi BE5000.** Download the [Plain and Full firmware](https://github.com/akzedevops/xiaomi-be5000-openwrt/releases/tag/be5000-openwrt-20261209-rc5.1). Full booted on a BE5000 over Ethernet with its settings preserved. LuCI shows the rear sockets as `lan1`, `lan2`, `lan3`, `eth1`. Plain passed offline verification. Both use the [signed RC5 package feed](https://akzedevops.github.io/xiaomi-be5000-openwrt/rc5/). The stock installer below downloads Pabragin’s images. [RC5.1 changes, upgrade and rollback](docs/en/rc5.1.md)
+
+### Original project by [Pabragin](https://github.com/pabragin/xiaomi-be5000-openwrt)
 
 > [!IMPORTANT]
 > **TL;DR.** This repository shows how to install OpenWrt on the Xiaomi BE5000 with only root SSH access, and how to recover the router over UART if the bootloader is broken.
