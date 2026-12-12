@@ -50,3 +50,11 @@ The maintainers retained two copies of the original signed APK backup. Its 99 AP
 The separate Argon staging index contains Argon `3.2.1-r20261210` and seven translations. The adjacent `source/` directory holds the build recipe and RC5-specific patch. The patch enforces whole-string validation on RC5 ucode. The build also preserves read access to stylesheets, scripts and catalogs. The source tests passed, with 108 Node and 84 Python tests.
 
 The integration test ran the RC5 ARM APK and LuCI services in isolated roots extracted from Full and Plain. Full upgraded its installed Argon. Plain tested both an upgrade from the old theme and a fresh install from Bootstrap. Authenticated pages served the theme assets over HTTP, and the upgrade retained custom settings, branding and wallpaper. Both profiles rolled back to the signed original theme and translation packages. Plain also returned to its original Bootstrap setup and 208-package set. Hardware and browser visual testing remain separate from these HTTP and package checks.
+
+## Signed feed verification
+
+The [signed feed workflow](../../.github/workflows/feed-update.yml) replaces the inherited SDK updater. It runs daily at 03:47 UTC, after changes to its inputs on main and on manual dispatch. It reads the rc5/kmods directories on be5000-feeds, verifies the signed indexes with the firmware public key, rebuilds package catalogs in temporary storage and checks module kernel dependencies. GitHub Pages and jsDelivr must serve the same index and kmod-dummy bytes as the published branch.
+
+New ABI directories are checked automatically. Add supported releases to REQUIRED in [the verifier](../../scripts/maintainer/verify-signed-feeds.py) to detect accidental removal. After publishing a feed, run Signed feed verification once Pages has deployed. If delivery differs, compare the branch and both endpoints before republishing.
+
+The separate RC5 feed check tracks upstream versions. Build and sign package changes on the build server with the matching firmware tree. Neither scheduled check needs a private signing key or write access to the feed.
