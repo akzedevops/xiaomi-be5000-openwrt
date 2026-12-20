@@ -28,7 +28,7 @@ def catalog(index):
 
 
 def validate(abi, entries):
-    match = re.fullmatch(r"(\d+\.\d+\.\d+)-(\d+)-([a-f0-9]{32})", abi)
+    match = re.fullmatch(r"(\d+\.\d+\.\d+(?:_rc[1-9][0-9]*)?)-(\d+)-([a-f0-9]{32})", abi)
     if not match:
         raise ValueError(f"Unexpected ABI directory {abi}")
     version, release, digest = match.groups()
@@ -40,6 +40,21 @@ def validate(abi, entries):
             deps = [d for d in p.get("depends", []) if d.startswith("kernel=")]
             if deps != [dep] or p["arch"] != "arm_cortex-a7":
                 raise ValueError(f"{abi} wrong kernel for {name} {deps}")
+
+
+def verify_delivery(base, file):
+    url = f"{base}/{file.parent.name}/{file.name}"
+    cmd = ["curl", "-fsSL", "--proto", "=https", "--retry", "3",
+           "--retry-max-time", "60", "--max-time", "30"]
+    if base == CDN:
+        # jsDelivr intermittently returns 403 even for unchanged files.
+        cmd.append("--retry-all-errors")
+    # A regular output file lets curl truncate a partial transfer before retrying.
+    with tempfile.TemporaryDirectory() as tmp:
+        downloaded = Path(tmp) / "download"
+        subprocess.run([*cmd, "--output", downloaded, url], check=True)
+        if downloaded.read_bytes() != file.read_bytes():
+            raise ValueError(f"Published bytes differ at {url}")
 
 
 def check(feed):
@@ -63,11 +78,7 @@ def check(feed):
     dummy = feed / f"kmod-dummy-{entries['kmod-dummy']['version']}.apk"
     for base in (PAGES, CDN):
         for file in (index, dummy):
-            url = f"{base}/{feed.name}/{file.name}"
-            body = subprocess.check_output(["curl", "-fsSL", "--proto", "=https",
-                                            "--retry", "3", "--max-time", "30", url])
-            if body != file.read_bytes():
-                raise ValueError(f"Published bytes differ at {url}")
+            verify_delivery(base, file)
     print(f"- {feed.name} passed with {len(entries)} packages, Pages and CDN", flush=True)
 
 
